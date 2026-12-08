@@ -20,6 +20,9 @@ mod tunnel;
 mod util;
 mod wizard;
 
+#[cfg(test)]
+mod docs_tests;
+
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::Config;

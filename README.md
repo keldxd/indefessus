@@ -186,6 +186,8 @@ Each test is a small, readable file in [`scenarios/`](scenarios/). Adding one is
 - **A flood can still slow the tracker link down.** The listener gives each visit 10 seconds to arrive and handles 16 at a time, so a few slow or broken connections cannot hide the agent's visit. Hundreds of them at once could still delay or drop visits while they last.
 - **The agent check needs the agent to reply to email.** An assistant that never sends email (one you only chat with) cannot confirm it is alive this way; use the guided tests for it.
 
+The full list of what Indefessus protects, from whom, and what it cannot see is in the threat model: [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
+
 ## Roadmap
 
 Plans, not features yet. In rough order:
