@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **cloudflared no longer sees your whole environment.** `indefessus listen --tunnel` used to start cloudflared with everything exported in the terminal, including the mail passwords Indefessus reads (`INDEFESSUS_SMTP_PASSWORD`, `INDEFESSUS_TRAP_PASSWORD`) and any unrelated keys. It now gets a short list: `PATH`, the home folder and the Windows system folders, temporary folders, proxy settings, certificate settings, and language and time zone. Proxy settings are the one intentional exception: they are passed as they are, so a user name and password written into one (`http://user:pass@proxy:8080`) still reaches cloudflared, because removing it would break the tunnel behind a proxy that needs a login. Indefessus now says when that happens, naming the setting but never showing its value; [SECURITY.md](SECURITY.md) explains it. Leftover `TUNNEL_` settings are no longer passed either. If your cloudflared needs a variable that is not on the list, the tunnel will not start; please open an issue naming it.
+
 ## 0.3.2 (2026-11-19)
 
 A security update to the email library, and a new look. What is tested, how it is scored and what the reports say do not change.
