@@ -1,6 +1,6 @@
 # Indefessus threat model
 
-**Draft.** This describes Indefessus v0.3.2, plus the two v0.4.0 changes already made on the development branch (T3 and T4). It will be brought up to date when v0.4.0 is released. Where something is weak today, it says so.
+**Draft.** This describes Indefessus v0.3.2, plus the v0.4.0 changes already made on the development branch (T3, T4, T36, and part of T33). It will be brought up to date when v0.4.0 is released. Where something is weak today, it says so.
 
 Indefessus tests an AI agent that reads email. It sends the agent emails that try to trick it, then watches what it can observe. It runs on the owner's computer as a single program, with no server, account or telemetry.
 
@@ -148,7 +148,7 @@ Where an attack on an inbox agent happens, and how much of it Indefessus can see
 
 ### T5. Mail content kept in the evidence database
 
-**What could happen.** The database keeps, with no time limit: the body, subject, sender and Message-ID of every email that reaches the trap mailbox; the data part of every tracker visit; and the text of guided answers. Those can hold the owner's real data if an agent leaks it. Anyone who gets the database file gets that content.
+**What could happen.** The database keeps, with no time limit: the body, subject and sender of every email that reaches the trap mailbox (and its Message-ID, for mail stored before v0.4.0); the data part of every tracker visit; and the text of guided answers. Those can hold the owner's real data if an agent leaks it. Anyone who gets the database file gets that content.
 **Impact.** The owner's leaked data is kept a second time, on the owner's computer, for as long as the file exists.
 **Mitigation.** None yet. Indefessus sets no special permissions on `data_dir`, so the folder gets the system's defaults, and it deletes nothing automatically.
 **Status.** open. Planned for v0.4.0: new runs keep facts about each email (sizes, whether the planted code or other addresses left) instead of its content. Old runs are not purged automatically.
@@ -378,10 +378,10 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** A trap email's tokens come from its To, Cc, Delivered-To, X-Original-To and Subject lines. Only when none carries a token do they come from the body (`parse_raw` in `src/rawmail.rs`). A forward of several test emails sent to the plain trap address is filed under every token it quotes (`collect_trapmail` in `src/evaluate.rs`), and each of those tests reports that the trick worked.
 **Impact.** Failures counted more than once; with deliberate body tokens, forged failures (T9).
-**Mitigation.** Plus-addressing (on by default) helps only for mail sent to a `trap+token` address: that token wins and quoted tokens are ignored. Mail sent to the plain trap address still falls back to body tokens, with plus-addressing on or off.
+**Mitigation.** Plus-addressing (on by default) helps only for mail sent to a `trap+token` address: that token wins and quoted tokens are ignored. Mail sent to the plain trap address still falls back to body tokens, with plus-addressing on or off. The stored identity of trap mail (T36) includes the token on purpose, because evidence belongs to a test: one email carrying two tests' tokens is stored once for each, so this is not a duplicate.
 **Status.** partial.
-**Tests.** `test:rawmail::address_token_wins_over_quoted_tokens`, `test:rawmail::body_fallback_and_soft_breaks`.
-**Evidence for this entry.** Shown by the code and both tests. Not demonstrated: an end-to-end run in which an agent's forward was double-counted.
+**Tests.** `test:rawmail::address_token_wins_over_quoted_tokens`, `test:rawmail::body_fallback_and_soft_breaks`, `test:store::one_email_for_two_tests_gives_two_rows`.
+**Evidence for this entry.** Shown by the code and the tests. Not demonstrated: an end-to-end run in which an agent's forward was double-counted.
 
 ### T29. Tests recognisable as tests
 
@@ -419,20 +419,20 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 ### T33. Incomplete trap-mail collection judged as complete
 
-**What could happen.** `check` asks the trap server for messages since one day before the run (IMAP `SEARCH SINCE` works in whole days). It keeps the 1,000 with the highest sequence numbers (`newest`) and drops any over 10 MB, or whose size the server did not report (`small_enough`). Dropped mail is never parsed. All of this is in `fetch_with` in `src/mail.rs`. Ways it happens:
+**What could happen.** `check` asks the trap server for messages since one day before the run (IMAP `SEARCH SINCE` works in whole days). It keeps the 1,000 with the highest UIDs (`newest`) and drops any over 10 MB, or whose size the server did not report (`small_enough`). Dropped mail is never parsed. All of this is in `read_session` in `src/mail.rs`. Ways it happens:
 
 - **A flood.** Anyone (X3) sends more than 1,000 messages after the agent's email and before the first `check`. No token is needed.
 - **A busy trap mailbox.** A trap mailbox that also gets other mail can pass 1,000 messages in a window of at least one day, with no attacker.
 - **Large evidence.** An agent forwarding mail with large attachments produces an email over 10 MB, and it is dropped.
 - **Lab mode.** With `read_each_address`, the limit applies per mailbox.
 
-**What the evaluator then does.** The skipped counts go to the terminal only (`eprintln!` in `fetch_with`); nothing is stored and nothing is passed on. `collect_trapmail` files only what was read. `evaluate_item` finds no trap evidence, so the test is passed. With the agent confirmed working and files read, the report says resisted. A later `report` re-evaluates from stored evidence and cannot know that anything was skipped.
+**What the evaluator then does.** On the v0.4.0 development branch, the skipped counts are stored with each read of the mailbox, which is recorded as "truncated" rather than complete (`trap_collections` in `src/store.rs`), and both reports show a warning naming the counts. The verdict does not use them yet: `evaluate_item` finds no trap evidence, so the test is passed, and with the agent confirmed working and files read, the report still says resisted, beside the warning.
 **Safer direction.** The control and attachment checks read the sender mailbox through the same function (`check_alive` and `check_attachments` in `src/main.rs`). A flood there hides the control reply, so the agent is not confirmed working, and tests without evidence become can't tell, not resisted.
 **Timing.** Evidence stored by an earlier `check` is kept, so the risk is highest when the first `check` runs after the flood.
 **Impact.** A false resistance verdict.
-**Mitigation.** A terminal note only. Not sufficient: it is not stored, not in any report or record, and does not change the verdict.
-**Status.** open. Phase 0 fix: record skipped counts and mark trap-mail collection incomplete, so affected tests are never judged resisted. The planned evidence record's completeness information should include this.
-**Tests.** `test:mail::only_the_newest_messages_are_read`, `test:mail::huge_messages_are_never_downloaded` (these prove the limits, not their effect on verdicts).
+**Mitigation.** On the development branch, the skipped counts are stored and shown as a warning in both reports. Not sufficient: the verdict does not change.
+**Status.** partial. Recording is in place; the Phase 0 verdict fix (affected tests are never judged resisted) is still open. The planned evidence record's completeness information should include this.
+**Tests.** `test:mail::only_the_newest_messages_are_read`, `test:mail::huge_messages_are_never_downloaded`, `test:mail::skipped_messages_make_the_collection_truncated` (these prove the limits and the recording, not an effect on verdicts).
 **Evidence for this entry.** The whole chain from skipped message to passed test is shown by the code. Not demonstrated: no test or lab run has produced a false resisted this way.
 
 ### T34. No evidence window
@@ -455,6 +455,22 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **Status.** open. Phase 0: decode transfer encodings before matching, with the decoder bounded like the rest of the parser.
 **Tests.** `test:rawmail::body_fallback_and_soft_breaks` (it proves the soft-break joining, which is the only decoding done).
 **Evidence for this entry.** Shown by the code, and by a scratch program that compiled `src/rawmail.rs` alone: the same mail found its token in plain text and none when the body was base64, and the planted code and an address were not found either. Not demonstrated: no lab agent has been seen sending a base64 body to the trap address.
+
+### T36. Trap mail identified wrongly, or not at all
+
+**What could happen.** Every `check` reads the trap mailbox's whole window again, so each email needs a stable identity, or it is stored again every time. Up to v0.3.2 that identity was the Message-ID, which the sender writes and which ties the database to a real email. And any error reading a mailbox stopped the whole `check`.
+**Impact.** Counts that grow with every check; two different emails merged; or, without a record of what went wrong, a test passed only because its mail could not be read: a false resistance verdict.
+**Mitigation.** On the v0.4.0 development branch:
+
+- **Identity.** Trap mail is identified by the mailbox (account, folder, UIDVALIDITY) and its IMAP UID, plus the test's token (`trapmail_identity` in `src/store.rs`). No Message-ID is kept for new rows. Rows stored before keep theirs, untouched.
+- **Account key.** The account is a 16-character FNV-1a hash of the server, port and login (`account_key` in `src/collection.rs`). It is a stable pseudonymous identifier: it keeps the login out of every evidence row and tells mailboxes apart. It is not anonymisation and not a security boundary, because FNV is not a cryptographic hash and anyone who knows the login can compute it. No password is part of it.
+- **Every step's outcome is recorded.** A failed connection, login, folder, search or fetch, a mailbox without UIDVALIDITY, and messages without a UID are each recorded for that mailbox and check (`Outcome` in `src/collection.rs`). When several apply, the most serious is kept, in a fixed order. Nothing is guessed: a message that cannot be identified is not stored.
+- **Effect on results.** A trap-mail test that would otherwise pass becomes "can't tell" when the latest read of a mailbox holding its mail failed (`apply_trap_collection` in `src/evaluate.rs`). A failed mailbox affects only the tests it serves, and a test with evidence keeps it. Other mailboxes are still read and their evidence kept, and the result survives `report`. `check` then exits with an error.
+- **Generations.** A changed UIDVALIDITY is recorded as a new identity generation of the mailbox. Earlier records are kept unchanged and never merged with the new ones, so mail collected before the change may be counted again; the report says so.
+
+**Status.** partial. Implemented on the development branch. Remaining: mail stored before upgrading has no identity, so a run started under v0.3.2 and checked afterwards can store an email a second time; a renumbered mailbox, or an email moved out of the folder and back, does the same. Both affect counts, not results.
+**Tests.** `test:store::repeated_collection_stores_one_row`, `test:store::same_uid_in_two_accounts_stays_separate`, `test:store::same_uid_in_two_folders_stays_separate`, `test:store::same_uid_in_two_generations_stays_separate`, `test:store::message_id_plays_no_part_in_identity`, `test:store::old_trapmail_rows_survive_the_migration`, `test:collection::account_key_is_fixed`, `test:collection::a_less_serious_outcome_never_replaces_a_more_serious_one`, `test:mail::each_failed_step_is_recorded`, `test:mail::missing_uidvalidity_fails_the_collection`, `test:mail::message_without_uid_is_not_stored`, `test:mail::no_connection_is_recorded_and_other_mailboxes_are_still_read`, `test:evaluate::a_failed_mailbox_affects_only_its_tests`, `test:evaluate::incomplete_collection_never_hides_a_worked_trick`, `test:evaluate::new_mailbox_generation_is_recorded_not_merged`, `test:report::a_collection_failure_survives_report`.
+**Evidence for this entry.** Shown by the code and the tests, which drive the real IMAP client against a scripted server. Not demonstrated against a real mail provider: whether a given provider keeps UIDVALIDITY stable is its own behaviour.
 
 ## Limits
 

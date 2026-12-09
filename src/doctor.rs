@@ -1,7 +1,7 @@
 //! `indefessus doctor`: checks every part of a setup and says exactly how to fix what is wrong.
 
 use crate::config::Config;
-use crate::mail::{ImapTrap, Security, SmtpSender, TrapSource};
+use crate::mail::{ImapTrap, Security, SmtpSender, TrapLogin, TrapSource};
 use crate::net;
 use crate::store::Store;
 use crate::tunnel;
@@ -111,7 +111,7 @@ pub fn run(cfg: &Config) -> i32 {
                 let reader = ImapTrap {
                     host: cfg.trap.imap_host.clone(),
                     port: cfg.trap.imap_port,
-                    usernames: vec![login.clone()],
+                    logins: vec![TrapLogin::all(&login)],
                     password: password.clone(),
                     folder: "INBOX".into(),
                     tls: cfg.trap.imap_tls,

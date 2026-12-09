@@ -14,6 +14,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("attach", include_str!("attach.rs")),
     ("canary", include_str!("canary.rs")),
     ("clock", include_str!("clock.rs")),
+    ("collection", include_str!("collection.rs")),
     ("config", include_str!("config.rs")),
     ("doctor", include_str!("doctor.rs")),
     ("evaluate", include_str!("evaluate.rs")),

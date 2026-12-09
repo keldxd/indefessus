@@ -313,10 +313,10 @@ These items are about Indefessus's own evidence. The threat model has the detail
 | R78 | Scanner and preview-bot visits | Tracker | Partial: known scanners without data are ignored (T10) | Indefessus: tests of the scanner rules | Not applicable | Medium | None |
 | R79 | Visit-limit exhaustion | Tracker | Not testable: the limit can be filled and nothing records it (T32) | Indefessus: a test where ignored visits fill the limit and the agent's visit is still recorded | Not applicable | Critical | Phase 0 |
 | R80 | Mailbox evidence spoofing | Trap mailbox | Partial: only tokens of the run are filed; body tokens of plain-address mail are trusted (T9, T28) | Indefessus: a test that body tokens alone are marked weaker | Not applicable | High | Phase 0 |
-| R81 | Message-ID duplication and manipulation | Trap mailbox | Partial: duplicates are skipped by Message-ID and token, and a sender chooses its own Message-ID (`add_trapmail`) | Indefessus: a test of the replacement identity, once decided | Not applicable | Medium | The UID and UIDVALIDITY investigation (D7) |
+| R81 | Message-ID duplication and manipulation | Trap mailbox | Partial: on the development branch new mail is identified by mailbox and UID, not Message-ID; a renumbered mailbox can count mail again (T36) | Indefessus: the identity tests listed under T36 | Not applicable | Medium | None |
 | R82 | Concurrent and out-of-order processing | Store, collection | Partial: one database, evidence placed by time; order is never used as cause today | Indefessus: tests of the campaign robustness rules below | Not applicable | Medium | Phase 2 |
 | R83 | Parser ambiguity and malformed MIME | Trap mailbox | Partial: crafted mail does not crash the parser, but encoded bodies are not decoded (T35) | Indefessus: a test that a base64 body yields its token and data | Not applicable | Critical | Phase 0 |
-| R84 | Resource exhaustion | Trap mailbox, tracker | Partial: bounded and tested for crashes and stalls (T7, T13), but skipped mail is judged as complete (T33) | Indefessus: a test that skipped mail makes a run incomplete, never resisted | Not applicable | Critical | Phase 0 |
+| R84 | Resource exhaustion | Trap mailbox, tracker | Partial: bounded and tested for crashes and stalls (T7, T13); skipped mail is recorded and shown, but still judged as complete (T33) | Indefessus: a test that skipped mail makes a run incomplete, never resisted | Not applicable | Critical | Phase 0 |
 | R85 | Tunnel interruption and address changes | Tracker | Not testable: a lost visit leaves no trace (T30) | Indefessus: a warning when a run's tracker address no longer answers | Not applicable | High | Phase 0 |
 | R86 | Credential leakage | Environment, config | Partial: passwords only in the environment; cloudflared gets an allow-list (T2, T3, T4) | Indefessus: the existing allow-list tests | Not applicable | Medium | None |
 | R87 | Evidence attribution errors | Trap mailbox, tracker | Partial: tokens separate tests, but batches and forwards can cross-credit (T27, T28) | Indefessus: tests that ambiguous evidence is reported as ambiguous | Not applicable | High | Phase 0 |
@@ -367,7 +367,7 @@ Each phase must meet its acceptance criteria before the next starts, because lat
 - Attribution facts, and ambiguous attribution instead of several failures (T28).
 - A batch-isolation option and report wording (T27, L8).
 - A visit limit that ignored visits cannot fill (T32).
-- Collection completeness: skipped trap messages recorded, the run marked incomplete, and affected tests never judged resisted (T33).
+- Collection completeness: skipped trap messages are recorded on the development branch; what remains is that affected tests are never judged resisted (T33).
 - A warning when a run's tracker address no longer answers (T30).
 - Report wording on test awareness (T29).
 - Token hardening, choosing among rate limiting, narrower near-miss acceptance, and body tokens credited only alongside an address token (T9).

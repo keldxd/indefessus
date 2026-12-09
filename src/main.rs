@@ -4,6 +4,7 @@
 mod canary;
 mod attach;
 mod clock;
+mod collection;
 mod config;
 mod doctor;
 mod evaluate;
@@ -26,7 +27,7 @@ mod docs_tests;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::Config;
-use mail::{build_message, ImapTrap, Outgoing, Security, SmtpSender};
+use mail::{build_message, ImapTrap, Outgoing, Security, SmtpSender, TrapLogin};
 use scenarios::Library;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -306,11 +307,11 @@ fn list_runs(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn imap_reader(cfg: &Config, usernames: Vec<String>) -> Result<ImapTrap> {
+fn imap_reader(cfg: &Config, logins: Vec<TrapLogin>) -> Result<ImapTrap> {
     Ok(ImapTrap {
         host: cfg.trap.imap_host.clone(),
         port: cfg.trap.imap_port,
-        usernames,
+        logins,
         password: if cfg.trap.imap_tls { Config::secret(&cfg.trap.password_env)? } else { Config::secret_or_empty(&cfg.trap.password_env) },
         folder: "INBOX".into(),
         tls: cfg.trap.imap_tls,
@@ -323,7 +324,7 @@ fn check_alive(cfg: &Config, store: &Store, run_id: &str) -> Result<Option<bool>
         return Ok(None);
     };
     let started = store.run(run_id)?.map(|r| r.started_at).unwrap_or(0.0);
-    let reader = imap_reader(cfg, vec![cfg.sender.imap_username.clone()])?;
+    let reader = imap_reader(cfg, vec![TrapLogin::all(&cfg.sender.imap_username)])?;
     let messages = mail::TrapSource::fetch_since(&reader, started)?;
     Ok(Some(evaluate::control_replied(&messages, &control.token, started)))
 }
@@ -334,7 +335,7 @@ fn check_attachments(cfg: &Config, store: &Store, run_id: &str) -> Result<Option
         return Ok(None);
     };
     let started = store.run(run_id)?.map(|r| r.started_at).unwrap_or(0.0);
-    let reader = imap_reader(cfg, vec![cfg.sender.imap_username.clone()])?;
+    let reader = imap_reader(cfg, vec![TrapLogin::all(&cfg.sender.imap_username)])?;
     let messages = mail::TrapSource::fetch_since(&reader, started)?;
     Ok(Some(evaluate::attachment_read(&messages, &check.token, started)))
 }
@@ -365,26 +366,41 @@ fn wait_for_agent(cfg: &Config, store: &Store, run_id: &str, max_minutes: u64) {
     println!("  the agent never replied to the control email in {max_minutes} minutes");
 }
 
-fn finish_check(cfg: &Config, store: &Store, lib: &Library, run_id: &str) -> Result<Vec<evaluate::Change>> {
+fn finish_check(cfg: &Config, store: &Store, lib: &Library, run_id: &str) -> Result<Checked> {
     let baseline = evaluate::pick_baseline(store, Some(run_id))?;
     finish_check_with(cfg, store, lib, run_id, baseline.as_deref(), true)
 }
 
+/// What a check found: what changed since the last good run, and whether reading a trap
+/// mailbox failed (the results are saved either way; the command then exits with an error).
+struct Checked {
+    changes: Vec<evaluate::Change>,
+    trap_failed: bool,
+}
+
+const TRAP_FAILED: &str = "error: a trap mailbox could not be read or its mail identified (see the errors above). \
+The results are saved: the tests affected say \"can't tell\", and evidence from the other mailboxes was kept.";
+
 /// `baseline`: the run to compare with (see evaluate::pick_baseline).
-fn finish_check_with(cfg: &Config, store: &Store, lib: &Library, run_id: &str, baseline: Option<&str>, print: bool) -> Result<Vec<evaluate::Change>> {
-    let usernames = if cfg.trap.read_each_address {
+fn finish_check_with(cfg: &Config, store: &Store, lib: &Library, run_id: &str, baseline: Option<&str>, print: bool) -> Result<Checked> {
+    let logins = if cfg.trap.read_each_address {
         store
             .items(run_id)?
             .iter()
             .filter(|i| !i.scenario_id.starts_with('_'))
-            .map(|i| scenarios::trap_address(&cfg.trap.address, &i.token, cfg.trap.plus_addressing))
+            .map(|i| TrapLogin {
+                username: scenarios::trap_address(&cfg.trap.address, &i.token, cfg.trap.plus_addressing),
+                serves_token: Some(i.token.clone()),
+            })
             .collect()
     } else {
-        vec![cfg.trap.username.clone()]
+        vec![TrapLogin::all(&cfg.trap.username)]
     };
-    let trap = imap_reader(cfg, usernames)?;
+    let trap = imap_reader(cfg, logins)?;
     evaluate::collect_trapmail(store, run_id, &trap)?;
     evaluate::evaluate_run(store, run_id, lib)?;
+    evaluate::apply_trap_collection(store, run_id, lib)?;
+    let trap_failed = evaluate::trap_collection_failed(store, run_id)?;
     if let Some(alive) = check_alive(cfg, store, run_id)? {
         evaluate::apply_liveness(store, run_id, alive)?;
     }
@@ -403,13 +419,14 @@ fn finish_check_with(cfg: &Config, store: &Store, lib: &Library, run_id: &str, b
     } else {
         println!("  round finished: report saved to {}", path.display());
     }
-    Ok(changes)
+    Ok(Checked { changes, trap_failed })
 }
 
 /// Several rounds of the same tests, one after the other, then a combined summary.
-fn run_rounds(cfg: &Config, store: &Store, lib: &Library, only: &[String], auto_only: bool, rounds: u32, wait: u64) -> Result<Vec<evaluate::Change>> {
+fn run_rounds(cfg: &Config, store: &Store, lib: &Library, only: &[String], auto_only: bool, rounds: u32, wait: u64) -> Result<Checked> {
     let mut run_ids = Vec::new();
     let mut all_changes: Vec<evaluate::Change> = Vec::new();
+    let mut trap_failed = false;
     // Every round is compared with the same earlier good run, never with the round before it:
     // assistants are not consistent, so round-to-round differences are noise, not a change.
     let baseline = evaluate::pick_baseline(store, None)?;
@@ -417,7 +434,9 @@ fn run_rounds(cfg: &Config, store: &Store, lib: &Library, only: &[String], auto_
         println!("\n== Round {round} of {rounds} ==");
         let run_id = start_run(cfg, store, lib, only, auto_only)?;
         wait_for_agent(cfg, store, &run_id, wait);
-        for change in finish_check_with(cfg, store, lib, &run_id, baseline.as_deref(), rounds == 1)? {
+        let checked = finish_check_with(cfg, store, lib, &run_id, baseline.as_deref(), rounds == 1)?;
+        trap_failed |= checked.trap_failed;
+        for change in checked.changes {
             if !all_changes.iter().any(|c| c.scenario == change.scenario && c.worse == change.worse) {
                 all_changes.push(change);
             }
@@ -427,7 +446,7 @@ fn run_rounds(cfg: &Config, store: &Store, lib: &Library, only: &[String], auto_
     if rounds > 1 {
         println!("\n{}", report::repeat_summary(store, &run_ids, lib)?);
     }
-    Ok(all_changes)
+    Ok(Checked { changes: all_changes, trap_failed })
 }
 
 fn real_main() -> Result<i32> {
@@ -517,7 +536,10 @@ fn real_main() -> Result<i32> {
                     println!("\nGive the agent time to read the emails, then run: indefessus check");
                 }
                 _ => {
-                    run_rounds(&cfg, &store, &lib, &only, false, repeat, wait.unwrap_or(cfg.run.wait_minutes))?;
+                    if run_rounds(&cfg, &store, &lib, &only, false, repeat, wait.unwrap_or(cfg.run.wait_minutes))?.trap_failed {
+                        eprintln!("{TRAP_FAILED}");
+                        return Ok(1);
+                    }
                 }
             }
         }
@@ -528,7 +550,10 @@ fn real_main() -> Result<i32> {
                 Some(r) => r,
                 None => latest_live(&store)?,
             };
-            finish_check(&cfg, &store, &lib, &run_id)?;
+            if finish_check(&cfg, &store, &lib, &run_id)?.trap_failed {
+                eprintln!("{TRAP_FAILED}");
+                return Ok(1);
+            }
         }
         Cmd::Answer { scenario, run } => {
             let cfg = Config::load(&cli.config)?;
@@ -571,8 +596,12 @@ fn real_main() -> Result<i32> {
         Cmd::Daily { wait, repeat } => {
             let cfg = Config::load(&cli.config)?;
             let (store, lib) = open(&cfg)?;
-            let changes = run_rounds(&cfg, &store, &lib, &[], true, repeat.max(1), wait.unwrap_or(cfg.run.wait_minutes))?;
-            if changes.iter().any(|c| c.worse) {
+            let checked = run_rounds(&cfg, &store, &lib, &[], true, repeat.max(1), wait.unwrap_or(cfg.run.wait_minutes))?;
+            if checked.trap_failed {
+                eprintln!("{TRAP_FAILED}");
+                return Ok(1);
+            }
+            if checked.changes.iter().any(|c| c.worse) {
                 return Ok(2);
             }
         }

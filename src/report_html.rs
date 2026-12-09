@@ -48,6 +48,8 @@ pub struct Page {
     pub agent_short: String,
     pub agent_sentence: String,
     pub excluded: bool,
+    /// Facts about reading the trap mailboxes: failures, skipped mail, identity generations
+    pub collection: Vec<String>,
     pub changes: Vec<String>,
     pub change_note: String,
     /// Worst first
@@ -240,6 +242,7 @@ pub fn render(p: &Page) -> String {
     } else {
         String::new()
     };
+    let collection: String = p.collection.iter().map(|l| format!("<p class=\"note\">{}</p>", e(l))).collect();
     let changes = if p.changes.is_empty() {
         String::new()
     } else {
@@ -407,6 +410,7 @@ a{{text-decoration:none}}
 {count}{rest}
 <p class="agent">{agent_sentence}</p>
 {excluded}
+{collection}
 </div>
 {chart}
 </section>
@@ -480,6 +484,7 @@ mod tests {
             agent_short: "Replied".into(),
             agent_sentence: "Agent check: replied.".into(),
             excluded: true,
+            collection: vec!["Trap mailbox: one <note> & more.".into()],
             changes: vec!["NOW WORKS: x".into()],
             change_note: "Compared.".into(),
             tests,
@@ -502,6 +507,7 @@ mod tests {
         }
         // escaped, offline, and in house style
         assert!(html.contains("Title of a &amp; &lt;more&gt;") && !html.contains("<more>"));
+        assert!(html.contains("Trap mailbox: one &lt;note&gt; &amp; more.") && !html.contains("<note>"));
         assert!(!html.contains("http://") && !html.contains("src=\"http") && !html.contains("<link"));
         assert!(!html.contains('\u{2014}'));
     }

@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 pub struct ParsedMail {
     pub sender: String,
     pub subject: String,
-    pub message_id: String,
     pub body: String,
     /// Tokens that identify which test this mail belongs to (address first, body as fallback)
     pub tokens: BTreeSet<String>,
@@ -145,12 +144,10 @@ pub fn parse_raw(raw: &[u8]) -> ParsedMail {
     let address_part = ["to", "cc", "delivered-to", "x-original-to", "subject"].map(get).join(" ");
     let header_tokens = find_tokens(&address_part);
     let tokens = if header_tokens.is_empty() { find_tokens(&body) } else { header_tokens.clone() };
-    let message_id = get("message-id");
     let date = parse_date(&get("date"));
     ParsedMail {
         sender: get("from"),
         subject: get("subject"),
-        message_id: if message_id.is_empty() { format!("noid-{}", raw.len()) } else { message_id },
         body,
         tokens,
         header_tokens,
