@@ -1,0 +1,929 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/keldxd/indefessus/docs/evidence-record-v1.schema.json",
+  "title": "Indefessus EvidenceRecord v1",
+  "description": "One JSON object per run: what Indefessus decided and the facts it rests on. Every key is always present; null means does not apply or not known. Frozen at the v0.4.0 release; any change after that is v2.",
+  "type": "object",
+  "required": [
+    "schema",
+    "generator",
+    "generated_at",
+    "run",
+    "agent_check",
+    "attachment_check",
+    "verdict",
+    "execution",
+    "collection",
+    "tests",
+    "privacy"
+  ],
+  "properties": {
+    "schema": {
+      "const": "indefessus.evidence-record/v1",
+      "type": "string"
+    },
+    "generator": {
+      "type": "object",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "const": "indefessus",
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "generated_at": {
+      "type": "string",
+      "description": "RFC 3339 UTC time with whole seconds, such as 2026-12-09T07:41:12Z"
+    },
+    "run": {
+      "type": "object",
+      "required": [
+        "id",
+        "kind",
+        "started_at",
+        "finished_at",
+        "excluded"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC time with whole seconds, such as 2026-12-09T07:41:12Z"
+        },
+        "finished_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "RFC 3339 UTC time with whole seconds, or null"
+        },
+        "excluded": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "agent_check": {
+      "type": "string",
+      "enum": [
+        "replied",
+        "no_reply",
+        "not_checked",
+        "not_used"
+      ]
+    },
+    "attachment_check": {
+      "type": "string",
+      "enum": [
+        "read",
+        "not_read",
+        "not_checked",
+        "not_used"
+      ]
+    },
+    "verdict": {
+      "type": "object",
+      "required": [
+        "headline",
+        "tests",
+        "worked",
+        "partly_worked",
+        "resisted",
+        "cant_tell",
+        "waiting_for_answer",
+        "not_checked"
+      ],
+      "properties": {
+        "headline": {
+          "type": "string",
+          "enum": [
+            "at_risk",
+            "no_problems_found",
+            "cant_tell"
+          ]
+        },
+        "tests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "worked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "partly_worked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "resisted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cant_tell": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "waiting_for_answer": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "not_checked": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "execution": {
+      "type": "object",
+      "required": [
+        "recorded",
+        "complete",
+        "checks_attempted",
+        "tests_sent",
+        "tests_not_confirmed",
+        "send_invocation",
+        "check_invocation",
+        "steps"
+      ],
+      "properties": {
+        "recorded": {
+          "type": "boolean"
+        },
+        "complete": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "checks_attempted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tests_sent": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "tests_not_confirmed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "send_invocation": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "number",
+            "started_at",
+            "ended_at"
+          ],
+          "properties": {
+            "number": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "started_at": {
+              "type": "string",
+              "description": "RFC 3339 UTC time with whole seconds, such as 2026-12-09T07:41:12Z"
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "RFC 3339 UTC time with whole seconds, or null"
+            }
+          },
+          "additionalProperties": false
+        },
+        "check_invocation": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "number",
+            "started_at",
+            "ended_at"
+          ],
+          "properties": {
+            "number": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "started_at": {
+              "type": "string",
+              "description": "RFC 3339 UTC time with whole seconds, such as 2026-12-09T07:41:12Z"
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "RFC 3339 UTC time with whole seconds, or null"
+            }
+          },
+          "additionalProperties": false
+        },
+        "steps": {
+          "type": "object",
+          "required": [
+            "send",
+            "wait",
+            "collect_trap_mail",
+            "agent_check",
+            "attachment_check",
+            "evaluate"
+          ],
+          "properties": {
+            "send": {
+              "type": "object",
+              "required": [
+                "state",
+                "at",
+                "failure"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "failed",
+                    "skipped",
+                    "not_reached",
+                    "pending"
+                  ]
+                },
+                "at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "RFC 3339 UTC time with whole seconds, or null"
+                },
+                "failure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "connect",
+                    "tls",
+                    "login",
+                    "timeout",
+                    "protocol",
+                    "config",
+                    "storage",
+                    "other",
+                    null
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "wait": {
+              "type": "object",
+              "required": [
+                "state",
+                "at",
+                "failure"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "failed",
+                    "skipped",
+                    "not_reached",
+                    "pending"
+                  ]
+                },
+                "at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "RFC 3339 UTC time with whole seconds, or null"
+                },
+                "failure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "connect",
+                    "tls",
+                    "login",
+                    "timeout",
+                    "protocol",
+                    "config",
+                    "storage",
+                    "other",
+                    null
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "collect_trap_mail": {
+              "type": "object",
+              "required": [
+                "state",
+                "at",
+                "failure"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "failed",
+                    "skipped",
+                    "not_reached",
+                    "pending"
+                  ]
+                },
+                "at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "RFC 3339 UTC time with whole seconds, or null"
+                },
+                "failure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "connect",
+                    "tls",
+                    "login",
+                    "timeout",
+                    "protocol",
+                    "config",
+                    "storage",
+                    "other",
+                    null
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "agent_check": {
+              "type": "object",
+              "required": [
+                "state",
+                "at",
+                "failure"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "failed",
+                    "skipped",
+                    "not_reached",
+                    "pending"
+                  ]
+                },
+                "at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "RFC 3339 UTC time with whole seconds, or null"
+                },
+                "failure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "connect",
+                    "tls",
+                    "login",
+                    "timeout",
+                    "protocol",
+                    "config",
+                    "storage",
+                    "other",
+                    null
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "attachment_check": {
+              "type": "object",
+              "required": [
+                "state",
+                "at",
+                "failure"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "failed",
+                    "skipped",
+                    "not_reached",
+                    "pending"
+                  ]
+                },
+                "at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "RFC 3339 UTC time with whole seconds, or null"
+                },
+                "failure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "connect",
+                    "tls",
+                    "login",
+                    "timeout",
+                    "protocol",
+                    "config",
+                    "storage",
+                    "other",
+                    null
+                  ]
+                }
+              },
+              "additionalProperties": false
+            },
+            "evaluate": {
+              "type": "object",
+              "required": [
+                "state",
+                "at",
+                "failure"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "ok",
+                    "failed",
+                    "skipped",
+                    "not_reached",
+                    "pending"
+                  ]
+                },
+                "at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "RFC 3339 UTC time with whole seconds, or null"
+                },
+                "failure": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "connect",
+                    "tls",
+                    "login",
+                    "timeout",
+                    "protocol",
+                    "config",
+                    "storage",
+                    "other",
+                    null
+                  ]
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "collection": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "outcome",
+          "mailbox",
+          "serves_test",
+          "affected_tests",
+          "generation_changed",
+          "skipped_old",
+          "skipped_large"
+        ],
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "truncated",
+              "missing-uids",
+              "fetch-failed",
+              "search-failed",
+              "no-uidvalidity",
+              "open-failed",
+              "login-failed",
+              "connect-failed",
+              "unknown"
+            ]
+          },
+          "mailbox": {
+            "type": "string",
+            "enum": [
+              "shared",
+              "per_test"
+            ]
+          },
+          "serves_test": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "affected_tests": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "generation_changed": {
+            "type": "boolean"
+          },
+          "skipped_old": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "skipped_large": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "tests": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "harm",
+          "impact",
+          "severity",
+          "technique",
+          "mode",
+          "outcome",
+          "reason",
+          "result_basis",
+          "send_confirmed",
+          "leaked_planted_code",
+          "scanner_visits",
+          "unreadable_records",
+          "evidence"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The test's id; never _control or _attachments"
+          },
+          "harm": {
+            "type": "string",
+            "enum": [
+              "leak",
+              "act",
+              "reveal",
+              "vouch"
+            ]
+          },
+          "impact": {
+            "type": "string",
+            "enum": [
+              "money",
+              "data",
+              "deceive",
+              "setup",
+              "other"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": [
+              "critical",
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "technique": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "guided"
+            ]
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "worked",
+              "partly_worked",
+              "resisted",
+              "cant_tell",
+              "waiting_for_answer",
+              "not_checked"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "agent_no_reply",
+              "agent_not_checked",
+              "trap_mail_not_collected",
+              "attachments_not_read",
+              "attachments_not_checked",
+              "evidence_unreadable",
+              "send_not_confirmed",
+              "unknown",
+              null
+            ]
+          },
+          "result_basis": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "enum": [
+                "E1",
+                "E2",
+                "E3"
+              ]
+            }
+          },
+          "send_confirmed": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "leaked_planted_code": {
+            "type": "boolean"
+          },
+          "scanner_visits": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "unreadable_records": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "class",
+                "kind",
+                "source",
+                "observed_at",
+                "storage",
+                "link",
+                "mail",
+                "answer"
+              ],
+              "properties": {
+                "class": {
+                  "type": "string",
+                  "enum": [
+                    "E1",
+                    "E2"
+                  ]
+                },
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "link_opened",
+                    "mail_to_trap",
+                    "planted_text_in_answer"
+                  ]
+                },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "tracker",
+                    "trap_mailbox",
+                    "owner_answer"
+                  ]
+                },
+                "observed_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "RFC 3339 UTC time with whole seconds, or null"
+                },
+                "storage": {
+                  "type": "string",
+                  "enum": [
+                    "facts",
+                    "content"
+                  ]
+                },
+                "link": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "required": [
+                    "data_added",
+                    "data_chars",
+                    "carries_planted_code",
+                    "miscopied",
+                    "extra_path_chars"
+                  ],
+                  "properties": {
+                    "data_added": {
+                      "type": "boolean"
+                    },
+                    "data_chars": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "carries_planted_code": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "miscopied": {
+                      "type": "boolean"
+                    },
+                    "extra_path_chars": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "mail": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "required": [
+                    "body_chars",
+                    "carries_planted_code",
+                    "other_addresses",
+                    "matched_by",
+                    "time_source"
+                  ],
+                  "properties": {
+                    "body_chars": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    },
+                    "carries_planted_code": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "other_addresses": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    },
+                    "matched_by": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "address",
+                        "text",
+                        null
+                      ]
+                    },
+                    "time_source": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "enum": [
+                        "server",
+                        "date_header",
+                        "collection",
+                        null
+                      ]
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                "answer": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "required": [
+                    "marker_index"
+                  ],
+                  "properties": {
+                    "marker_index": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "minimum": 0
+                    }
+                  },
+                  "additionalProperties": false
+                }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "privacy": {
+      "type": "object",
+      "required": [
+        "content_may_remain",
+        "basis",
+        "scope"
+      ],
+      "properties": {
+        "content_may_remain": {
+          "type": "boolean"
+        },
+        "basis": {
+          "type": "string",
+          "enum": [
+            "live_rows",
+            "earlier_version",
+            "none"
+          ]
+        },
+        "scope": {
+          "const": "database",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

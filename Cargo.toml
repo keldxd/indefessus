@@ -2,6 +2,7 @@
 name = "indefessus"
 version = "0.3.2"
 edition = "2021"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "Check whether the AI agent connected to your inbox can be turned against you, then re-check it every day for silent changes."
 repository = "https://github.com/keldxd/indefessus"

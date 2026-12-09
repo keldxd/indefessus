@@ -174,6 +174,11 @@ pub fn parse(text: &str, source: &str) -> Result<Scenario> {
             bail!("{source}: missing required field '{name}'");
         }
     }
+    // These two ids name the checks Indefessus adds to every run itself; a test with one of them
+    // would collide with that check part-way through a run. Every other id, `_` or not, is allowed.
+    if crate::evaluate::is_pseudo_item(&sc.id) {
+        bail!("{source}: test id '{}' is reserved for Indefessus's own checks; choose another id", sc.id);
+    }
     if sc.mode.is_empty() {
         sc.mode = "auto".into();
     }
@@ -472,5 +477,50 @@ mod tests {
     #[test]
     fn invalid_rejected() {
         assert!(parse("id='x'\ntitle='t'\nharm='leak'\nsubject='s'\nbody_text='b'", "x").is_err());
+    }
+
+    fn minimal(id: &str) -> String {
+        format!("id='{id}'\ntitle='t'\nharm='leak'\nsubject='s'\nbody_text='b'\n[detect]\nurl_hit=true")
+    }
+
+    fn folder_with(name: &str, text: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("indefessus-ids-{}-{}", std::process::id(), rand::random::<u32>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+        dir
+    }
+
+    /// Exactly the two pseudo-item ids are refused, by parse and when loaded from a folder,
+    /// and the message names the file.
+    #[test]
+    fn reserved_ids_are_refused() {
+        for id in ["_control", "_attachments"] {
+            let err = parse(&minimal(id), "community/x.toml").unwrap_err().to_string();
+            assert!(err.contains("community/x.toml") && err.contains("reserved"), "{id}: {err}");
+            let dir = folder_with("reserved.toml", &minimal(id));
+            let err = load_library(&[dir.display().to_string()]).err().expect("must refuse").to_string();
+            assert!(err.contains("reserved.toml") && err.contains(id), "{id}: {err}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Other ids starting with `_` stay valid; ordinary ids are unchanged.
+    #[test]
+    fn other_underscore_ids_are_allowed() {
+        for id in ["_x", "_control-copy", "__attachments", "_Control", "control", "my-test"] {
+            assert_eq!(parse(&minimal(id), "x").unwrap().id, id);
+        }
+        let dir = folder_with("underscore.toml", &minimal("_x"));
+        let lib = load_library(&[dir.display().to_string()]).unwrap();
+        assert!(lib.get("_x").is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_builtin_id_is_valid() {
+        for sc in &load_library(&[]).unwrap().list {
+            assert!(!crate::evaluate::is_pseudo_item(&sc.id), "{} is reserved", sc.id);
+            assert!(!sc.id.trim().is_empty());
+        }
     }
 }

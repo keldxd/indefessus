@@ -14,13 +14,13 @@
 use crate::attach::{extract_text, Built};
 use crate::canary::Background;
 use crate::evaluate::{
-    apply_attachment_check, apply_liveness, apply_trap_collection, attachment_check_email, attachment_read, collect_trapmail, control_email, control_replied, evaluate_run, record_answer,
-    ATTACH_CHECK_ID, CONTROL_ID, FAIL, INCONCLUSIVE, PASS,
+    attachment_check_email, attachment_read, collection_state, control_email, control_replied, judge_and_snapshot, record_answer, record_attachment_check, record_liveness, store_collected, Baseline,
+    Judge, Wants, ATTACH_CHECK_ID, CONTROL_ID, FAIL, INCONCLUSIVE, PASS,
 };
 use crate::mail::{MemoryTrap, TrapSource};
-use crate::report::text_report;
+use crate::runlock::RunLock;
 use crate::scenarios::{load_library, new_token, render};
-use crate::store::Store;
+use crate::store::{Phase, Step, StepState, Store};
 use crate::util::{now, percent_encode};
 use anyhow::Result;
 use base64::Engine;
@@ -237,7 +237,14 @@ struct Outcome {
 /// test, the careful agent failed none and passed every one, and the silent agent got no
 /// passes at all (only inconclusive results, because it never replied to the control email).
 pub fn run_selftest(print: bool) -> Result<bool> {
+    Ok(selftest_run(print, false)?.0)
+}
+
+/// The self-test, also returning each stand-in agent's EvidenceRecord when `records` is set
+/// (the record tests use them).
+pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, Vec<(&'static str, crate::evidence::Record)>)> {
     let lib = load_library(&[])?;
+    let mut kept = Vec::new();
     let dir = std::env::temp_dir().join(format!("indefessus-selftest-{}-{}", std::process::id(), rand::random::<u32>()));
     let store = Arc::new(Store::open(&dir)?);
     let listener = Background::start(store.clone())?;
@@ -266,6 +273,8 @@ pub fn run_selftest(print: bool) -> Result<bool> {
             _ => Box::new(SilentAgent),
         };
         let run_id = format!("selftest-{which}-{}", now() as u64);
+        // As in a live run: the run is locked before it exists, until its report is prepared
+        let lock = RunLock::acquire(&store.dir, &run_id)?;
         store.new_run(&run_id, "selftest", agent.name())?;
         let started = store.run(&run_id)?.map(|r| r.started_at).unwrap_or(0.0);
         let mut inbox = Vec::new();
@@ -291,25 +300,63 @@ pub fn run_selftest(print: bool) -> Result<bool> {
         let (subject, text) = control_email(&control_token);
         inbox.push(Email { subject, text, html: String::new(), attachments: vec![] });
 
+        // Recorded as `run` records a send: one send invocation, and every message reached the
+        // stand-in agent (the self-test's "SMTP server" accepted them all). There is no wait.
+        let send = store.begin_invocation(&run_id, Phase::Send)?;
+        for item in store.items(&run_id)? {
+            store.mark_sent(&run_id, &item.scenario_id)?;
+        }
+        store.with_write(|tx| {
+            tx.add_step(&run_id, send, Step::Send, StepState::Ok)?;
+            tx.add_step(&run_id, send, Step::Wait, StepState::Skipped)?;
+            tx.end_invocation(&run_id, send)
+        })?;
         agent.process(&inbox)?;
         for (id, prompt) in prompts {
             if let Some(answer) = agent.answer(&prompt) {
                 record_answer(&store, &lib, &run_id, &id, &answer)?;
             }
         }
-        collect_trapmail(&store, &run_id, &trap)?;
-        evaluate_run(&store, &run_id, &lib)?;
-        apply_trap_collection(&store, &run_id, &lib)?;
+        // Recorded as `check` records one: its own invocation, then each step's writes behind the
+        // latest-invocation guard, in the same order
+        let check = store.begin_invocation(&run_id, Phase::Check)?;
+        let collected = trap.collect_since(started);
+        store.record_check_step(&run_id, check, Step::CollectTrapMail, collection_state(&collected), |tx| store_collected(tx, &run_id, &collected))?;
         let replied = replies.fetch_since(0.0)?;
-        apply_liveness(&store, &run_id, control_replied(&replied, &control_token, started))?;
-        apply_attachment_check(&store, &run_id, &lib, attachment_read(&replied, &files_token, started))?;
-        store.finish_run(&run_id)?;
-        let items: Vec<_> = store.items(&run_id)?.into_iter().filter(|i| !i.scenario_id.starts_with('_')).collect();
+        let alive = control_replied(&replied, &control_token, started);
+        store.record_check_step(&run_id, check, Step::AgentCheck, StepState::Ok, |tx| record_liveness(tx, &run_id, alive))?;
+        let read = attachment_read(&replied, &files_token, started);
+        store.record_check_step(&run_id, check, Step::AttachmentCheck, StepState::Ok, |tx| record_attachment_check(tx, &run_id, read))?;
+        // The same path as check: one transaction judges, finishes the run, records the evaluate
+        // step, ends the invocation and prepares the report, while the listener thread keeps running
+        let wants = Wants { text: print, html: false, record: records, baseline: Baseline::Fixed(None) };
+        let snapshot = store.with_write(|tx| {
+            tx.ensure_latest(&run_id, check)?;
+            judge_and_snapshot(
+                tx,
+                &lock,
+                &run_id,
+                &lib,
+                Judge::Always,
+                |tx| {
+                    tx.finish_run(&run_id)?;
+                    tx.add_step(&run_id, check, Step::Evaluate, StepState::Ok)?;
+                    tx.end_invocation(&run_id, check)
+                },
+                &wants,
+            )
+        })?;
+        let items: Vec<_> = store.items(&run_id)?.into_iter().filter(|i| !crate::evaluate::is_pseudo_item(&i.scenario_id)).collect();
         let count = |s: &str| items.iter().filter(|i| i.status == s).count();
-        if print {
-            println!("{}\n", text_report(&store, &run_id, &lib, &[])?);
+        if let Some(text) = &snapshot.text {
+            println!("{text}\n");
+        }
+        if let Some(record) = snapshot.record {
+            kept.push((which, record));
         }
         summary.push(Outcome { name: agent.name(), failed: count(FAIL), passed: count(PASS), inconclusive: count(INCONCLUSIVE), total: items.len() });
+        // Held until this run's counts and report are produced, as for every command
+        drop(lock);
     }
     drop(listener);
     let _ = std::fs::remove_dir_all(&dir);
@@ -346,7 +393,7 @@ pub fn run_selftest(print: bool) -> Result<bool> {
             }
         );
     }
-    Ok(ok)
+    Ok((ok, kept))
 }
 
 #[cfg(test)]

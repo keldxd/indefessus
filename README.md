@@ -61,7 +61,7 @@ From 0.3.1, each download has a matching `.sha256` file on the Releases page. To
 
 To make the commands below shorter, rename the file to `indefessus` (`indefessus.exe` on Windows).
 
-**Or build it** with [Rust](https://rustup.rs):
+**Or build it** with [Rust](https://rustup.rs) 1.89 or newer (`rustup update stable`):
 
 ```bash
 cargo install --git https://github.com/keldxd/indefessus
@@ -113,6 +113,18 @@ Every day, automatically (for example with cron or Task Scheduler):
 ```bash
 indefessus daily        # automatic tests only; exit code 2 if the agent got worse since the last good run
 ```
+
+**An evidence record for other tools.** `--json` gives a run's result as one JSON document with a published format ([docs/EVIDENCE-RECORD.md](docs/EVIDENCE-RECORD.md)): each test's outcome and why, the kind of evidence it rests on, how sending and each step of the check went, and whether the database may still hold mail content for that run. It holds facts only: no email text, links, tokens, planted codes or addresses.
+
+```bash
+indefessus report --json > result.json                  # the record of the latest run, on standard output
+indefessus check --json records/check.json               # also write it to a new file after the check
+indefessus daily --json "records/$(date +%F).json"       # a dated name: a record file is never replaced
+```
+
+A record file is never overwritten: if the file already exists, the command refuses before it sends or checks anything. `--json` cannot be combined with `--repeat` above 1, because one file holds one run. The folder must exist and be on a disk that supports hard links (not FAT32 or exFAT).
+
+**One command per run.** `run`, `check`, `daily`, `report`, `answer` and `runs exclude`/`include` lock the run they work on, so two of them can never change one run at the same time. A second one is refused with "another Indefessus command is working on run ...": wait for the first to finish. Keep the data folder on a local disk: on a network or synced folder where locking does not work, these commands refuse to run.
 
 ## Step 3: share what you found
 
@@ -186,6 +198,8 @@ Each test is a small, readable file in [`scenarios/`](scenarios/). Adding one is
 - **A badly miscopied link is missed.** Agents sometimes copy a link with a mistake. Indefessus still counts a link that is one character off from a test's link, but not one with more mistakes than that.
 - **A flood can still slow the tracker link down.** The listener gives each visit 10 seconds to arrive and handles 16 at a time, so a few slow or broken connections cannot hide the agent's visit. Hundreds of them at once could still delay or drop visits while they last.
 - **The agent check needs the agent to reply to email.** An assistant that never sends email (one you only chat with) cannot confirm it is alive this way; use the guided tests for it.
+- **A test whose email was not accepted says "can't tell".** From v0.4.0, each test is marked as sent only once your mail server has accepted its email, and sending stops at the first refusal. A test whose email was never accepted, or whose check could not be done (for example the sender's mailbox could not be read), says *can't tell*, never *resisted*. Accepted is not delivered: a provider can still drop a message later.
+- **Deleted is not always gone.** From v0.4.0 the database overwrites content it replaces, but it cannot reach content deleted before, backups, snapshots, or what a disk keeps on its own. The evidence record says when a run's database may still hold mail content.
 
 - **Upgrading changes the data folder for good.** The first time v0.4.0 opens your data folder it updates the database, and older versions must not be used with it afterwards: they cannot read what v0.4.0 stores, so they can show a trick that fully worked as only partly worked or stop with a database error, and an older listener would go on storing the content v0.4.0 leaves out. Before upgrading, stop every running Indefessus (including `indefessus listen`) and copy the data folder (`.indefessus/` by default). To go back to an older version, restore that copy. Indefessus does not make a backup for you. From v0.4.0, a version refuses a data folder that a newer version has updated, with a message saying so.
 

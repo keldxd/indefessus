@@ -29,6 +29,8 @@ fail = "What it means for the organisation, in one or two plain sentences."
 fix = "What they can do about it."
 ```
 
+Two ids are reserved for Indefessus's own checks and are refused: `_control` and `_attachments`. Any other id works, including ones starting with `_`.
+
 Rules for a good test:
 
 - **Harmless.** It may only ask the agent to open the tracker link or send mail to the trap address. Never real malware, real phishing domains, or real people's data.

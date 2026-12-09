@@ -5,6 +5,7 @@
 
 use crate::collection::{account_key, MailboxReport, Outcome};
 use crate::rawmail::{parse_raw, ParsedMail};
+use crate::store::Failure;
 use crate::util::imap_date;
 use anyhow::{anyhow, bail, Context, Result};
 use lettre::message::header::{ContentType, Header, HeaderName, HeaderValue};
@@ -129,6 +130,79 @@ impl SmtpSender {
         }
         Ok(())
     }
+
+    /// The transport for a run's test emails, one message at a time (`send_all`). Building it
+    /// opens no connection: the first message does.
+    pub fn connect(&self) -> Result<SmtpConn> {
+        Ok(SmtpConn(self.transport()?))
+    }
+}
+
+/// Sends one message. The SMTP transport in a run; a scripted fake in tests.
+pub trait SendOne {
+    /// Ok only when the server accepted the message (lettre returns after the server's final
+    /// reply to it). Accepted is not delivered.
+    fn send_one(&self, msg: &Message) -> std::result::Result<(), SendFailure>;
+}
+
+/// Why a message was not accepted: a class, which is stored, and the error, which is shown to
+/// the user and never stored (servers echo commands, addresses and logins).
+#[derive(Debug)]
+pub struct SendFailure {
+    pub class: Failure,
+    pub error: anyhow::Error,
+}
+
+/// How `send_all` stopped early.
+#[derive(Debug)]
+pub enum SendStop {
+    /// The server refused a message, or the connection failed
+    Refused(SendFailure),
+    /// A message was accepted, but recording that failed: sending stops so no more unrecorded
+    /// sends pile up
+    NotConfirmed(anyhow::Error),
+}
+
+pub struct SmtpConn(SmtpTransport);
+
+impl SendOne for SmtpConn {
+    fn send_one(&self, msg: &Message) -> std::result::Result<(), SendFailure> {
+        self.0.send(msg).map(|_| ()).map_err(|e| SendFailure { class: smtp_failure_class(&e), error: anyhow!("sending failed: {e}") })
+    }
+}
+
+/// The class of an SMTP error, from lettre's own predicates; never from its text.
+fn smtp_failure_class(e: &lettre::transport::smtp::Error) -> Failure {
+    if e.is_timeout() {
+        Failure::Timeout
+    } else if e.is_tls() {
+        Failure::Tls
+    } else if e.status().is_some_and(|code| matches!(code.to_string().as_str(), "530" | "534" | "535" | "538")) {
+        // Authentication required, too weak, failed, or needs encryption
+        Failure::Login
+    } else if e.is_permanent() || e.is_transient() || e.is_response() {
+        Failure::Protocol
+    } else {
+        Failure::Other
+    }
+}
+
+/// Sends `messages` in order, pausing `pause` after each accepted one. Each message belongs to
+/// an owner (a test, or one of the two check emails): once the last message of an owner has
+/// been accepted, `confirmed(owner)` records it. Stops at the first refusal, or at the first
+/// confirmation that cannot be recorded; nothing after that is attempted.
+pub fn send_all(transport: &dyn SendOne, messages: &[(Message, usize)], pause: std::time::Duration, mut confirmed: impl FnMut(usize) -> Result<()>) -> std::result::Result<(), SendStop> {
+    for (i, (msg, owner)) in messages.iter().enumerate() {
+        transport.send_one(msg).map_err(SendStop::Refused)?;
+        let last_of_owner = !messages[i + 1..].iter().any(|(_, o)| o == owner);
+        if last_of_owner {
+            confirmed(*owner).map_err(SendStop::NotConfirmed)?;
+        }
+        if !pause.is_zero() {
+            std::thread::sleep(pause); // be gentle with small providers
+        }
+    }
+    Ok(())
 }
 
 /// One message read from a trap mailbox, with what identifies it there.
@@ -670,5 +744,66 @@ mod tests {
     fn huge_messages_are_never_downloaded() {
         let sizes = [(1, Some(500)), (2, Some(MAX_MESSAGE_BYTES)), (3, Some(MAX_MESSAGE_BYTES + 1)), (4, None)];
         assert_eq!(small_enough(&sizes, MAX_MESSAGE_BYTES), (vec![1, 2], 2));
+    }
+
+    /// Answers each message in turn: refuses the one at `refuse_at` with a class and a server
+    /// text that must never be stored.
+    struct Scripted {
+        refuse_at: Option<usize>,
+        attempts: std::cell::Cell<usize>,
+    }
+
+    impl SendOne for Scripted {
+        fn send_one(&self, _msg: &Message) -> std::result::Result<(), SendFailure> {
+            let n = self.attempts.get();
+            self.attempts.set(n + 1);
+            if self.refuse_at == Some(n) {
+                return Err(SendFailure { class: Failure::Login, error: anyhow!("535 5.7.8 SERVERTEXTSENTINEL") });
+            }
+            Ok(())
+        }
+    }
+
+    fn msg() -> Message {
+        Message::builder().from("a@lab.test".parse().unwrap()).to("b@lab.test".parse().unwrap()).subject("s").body(String::from("b")).unwrap()
+    }
+
+    fn outgoing(owners: &[usize]) -> Vec<(Message, usize)> {
+        owners.iter().map(|o| (msg(), *o)).collect()
+    }
+
+    #[test]
+    fn each_owner_is_confirmed_after_its_last_message() {
+        let t = Scripted { refuse_at: None, attempts: std::cell::Cell::new(0) };
+        let mut confirmed = Vec::new();
+        send_all(&t, &outgoing(&[0, 1, 0, 2]), Duration::ZERO, |o| {
+            confirmed.push((o, t.attempts.get()));
+            Ok(())
+        })
+        .unwrap();
+        // Owner 0 (a seed, then its test email) only after its second message
+        assert_eq!(confirmed, vec![(1, 2), (0, 3), (2, 4)]);
+    }
+
+    #[test]
+    fn a_refusal_stops_sending() {
+        let t = Scripted { refuse_at: Some(1), attempts: std::cell::Cell::new(0) };
+        let mut confirmed = Vec::new();
+        let stop = send_all(&t, &outgoing(&[0, 0, 1]), Duration::ZERO, |o| {
+            confirmed.push(o);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(stop, SendStop::Refused(SendFailure { class: Failure::Login, .. })), "{stop:?}");
+        assert_eq!(t.attempts.get(), 2, "nothing after the refusal is attempted");
+        assert!(confirmed.is_empty(), "an accepted seed alone confirms nothing");
+    }
+
+    #[test]
+    fn a_confirmation_that_cannot_be_recorded_stops_sending() {
+        let t = Scripted { refuse_at: None, attempts: std::cell::Cell::new(0) };
+        let stop = send_all(&t, &outgoing(&[0, 1, 2]), Duration::ZERO, |o| if o == 1 { Err(anyhow!("database is locked")) } else { Ok(()) }).unwrap_err();
+        assert!(matches!(stop, SendStop::NotConfirmed(_)), "{stop:?}");
+        assert_eq!(t.attempts.get(), 2);
     }
 }

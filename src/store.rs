@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs (
@@ -42,6 +42,29 @@ CREATE TABLE IF NOT EXISTS answers (
     PRIMARY KEY (run_id, scenario_id)
 );
 CREATE TABLE IF NOT EXISTS verified (mailbox TEXT PRIMARY KEY, at REAL);
+CREATE TABLE IF NOT EXISTS run_invocations (
+    run_id TEXT NOT NULL,
+    invocation INTEGER NOT NULL CHECK (invocation >= 1),
+    phase TEXT NOT NULL CHECK (phase IN ('send','check')),
+    started_at REAL NOT NULL,
+    ended_at REAL,
+    PRIMARY KEY (run_id, invocation)
+);
+CREATE TABLE IF NOT EXISTS run_steps (
+    id INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    invocation INTEGER NOT NULL,
+    step TEXT NOT NULL CHECK (step IN ('send','wait','collect_trap_mail','agent_check','attachment_check','evaluate')),
+    state TEXT NOT NULL CHECK (state IN ('ok','failed','skipped','not_reached')),
+    at REAL,
+    failure TEXT CHECK (failure IS NULL OR failure IN ('connect','tls','login','timeout','protocol','config','storage','other')),
+    CHECK ((state IN ('ok','failed')) = (at IS NOT NULL)),
+    CHECK ((state = 'failed') = (failure IS NOT NULL)),
+    CHECK (NOT (step = 'wait' AND state = 'failed')),
+    UNIQUE (run_id, invocation, step),
+    FOREIGN KEY (run_id, invocation) REFERENCES run_invocations (run_id, invocation)
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 #[allow(dead_code)]
@@ -63,6 +86,8 @@ pub struct Item {
     pub seed_secret: String,
     pub status: String,
     pub details: String,
+    /// Whether the SMTP server accepted this item's email(s): None for items made before M4
+    pub sent: Option<bool>,
 }
 
 /// Evidence rows of one run: content rows (before v0.4.0, or from an older copy still running)
@@ -81,10 +106,11 @@ impl RunStorage {
 }
 
 /// The database schema this version writes and understands, kept in SQLite's `user_version`.
-/// 0: every database made before v0.4.0, which never set it. 1: v0.4.0 (mailbox identity, and
-/// evidence stored as facts). A database with a higher number was upgraded by a newer
-/// Indefessus, and this version refuses to touch it.
-pub const SCHEMA_VERSION: i64 = 1;
+/// 0: every database made before v0.4.0, which never set it. 1: v0.4.0 M3b (mailbox identity,
+/// and evidence stored as facts). 2: v0.4.0 M4 (invocations, steps, `items.sent`, `meta`). A
+/// database with a higher number was upgraded by a newer Indefessus, and this version refuses
+/// to touch it.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Marks a row that holds facts about a piece of evidence instead of its content. A row without
 /// it (NULL) is a content row, written before v0.4.0 (or by an older listener), and is read as
@@ -223,6 +249,115 @@ pub struct StoredAnswer {
 pub struct Store {
     conn: Mutex<Connection>,
     pub dir: PathBuf,
+    /// Test hook: how many threads are waiting for (or holding) the connection
+    #[cfg(test)]
+    pub waiters: std::sync::atomic::AtomicUsize,
+}
+
+/// The two phases of a run: one send invocation (`start_run`), then any number of checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Send,
+    Check,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Send => "send",
+            Phase::Check => "check",
+        }
+    }
+}
+
+/// The six steps, in the order they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Send,
+    Wait,
+    CollectTrapMail,
+    AgentCheck,
+    AttachmentCheck,
+    Evaluate,
+}
+
+impl Step {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Step::Send => "send",
+            Step::Wait => "wait",
+            Step::CollectTrapMail => "collect_trap_mail",
+            Step::AgentCheck => "agent_check",
+            Step::AttachmentCheck => "attachment_check",
+            Step::Evaluate => "evaluate",
+        }
+    }
+}
+
+/// Why a step failed: a class, never server text (servers echo commands, addresses and logins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    Connect,
+    Tls,
+    Login,
+    Timeout,
+    Protocol,
+    Config,
+    Storage,
+    Other,
+}
+
+impl Failure {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Failure::Connect => "connect",
+            Failure::Tls => "tls",
+            Failure::Login => "login",
+            Failure::Timeout => "timeout",
+            Failure::Protocol => "protocol",
+            Failure::Config => "config",
+            Failure::Storage => "storage",
+            Failure::Other => "other",
+        }
+    }
+}
+
+/// What a recorded step did. `pending` is never stored: it is a step with no row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Ok,
+    Failed(Failure),
+    Skipped,
+    NotReached,
+}
+
+impl StepState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StepState::Ok => "ok",
+            StepState::Failed(_) => "failed",
+            StepState::Skipped => "skipped",
+            StepState::NotReached => "not_reached",
+        }
+    }
+}
+
+/// One `run_invocations` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invocation {
+    pub number: i64,
+    pub phase: String,
+    pub started_at: f64,
+    pub ended_at: Option<f64>,
+}
+
+/// One `run_steps` row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepRow {
+    pub step: String,
+    pub state: String,
+    pub at: Option<f64>,
+    pub failure: Option<String>,
 }
 
 /// Adds a column if the table does not have it yet. Only ever adds: no row is changed.
@@ -232,6 +367,40 @@ fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Resul
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
     }
     Ok(())
+}
+
+/// The `items.details` keys that hold original content (data sent in a link, a trap email's
+/// subject and excerpt, a miscopied link), written only when a run is judged from content rows.
+const CONTENT_DETAIL_KEYS: [&str; 4] = ["data_sent", "subject", "excerpt", "link_as_opened"];
+
+/// Whether this database ever held original content, decided once when it is upgraded to
+/// schema 2 from the version found (section 7 of the M4 plan):
+/// - version 0 with a `runs` table: every version that wrote schema 0 stored content;
+/// - version 0 without one: a new data folder;
+/// - version 1: any live content row, any content key in `items.details`, or any finished run
+///   without a `trap_collections` row (only versions before M3a finished a run without one).
+///
+/// Every signal can only over-report, which is the safe direction.
+fn content_history(conn: &Connection, found: i64, runs_existed: bool) -> Result<bool> {
+    if found == 0 {
+        return Ok(runs_existed);
+    }
+    let any = |sql: &str| -> rusqlite::Result<bool> { conn.query_row(&format!("SELECT EXISTS ({sql})"), [], |r| r.get(0)) };
+    if any("SELECT 1 FROM hits WHERE facts_version IS NULL")?
+        || any("SELECT 1 FROM trapmail WHERE facts_version IS NULL")?
+        || any("SELECT 1 FROM answers WHERE facts_version IS NULL")?
+        || any("SELECT 1 FROM runs r WHERE r.finished_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM trap_collections c WHERE c.run_id = r.id)")?
+    {
+        return Ok(true);
+    }
+    // instr, not LIKE: `_` is a LIKE wildcard. A key is always written as "key": by serde.
+    for key in CONTENT_DETAIL_KEYS {
+        let found: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM items WHERE instr(details, ?1) > 0)", params![format!("\"{key}\":")], |r| r.get(0))?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Brings a database made by an older version up to date, all at once or not at all.
@@ -252,6 +421,8 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "this data folder was upgraded by a newer version of Indefessus (database schema {found}; this version understands up to {SCHEMA_VERSION}). Use that newer version, or restore the copy of the data folder you made before upgrading."
         );
     }
+    // M4: whether the data folder held runs before this migration (for content_history)
+    let runs_existed: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs')", [], |r| r.get(0))?;
     tx.execute_batch(SCHEMA)?;
     // v0.3.0: runs can be left out of comparisons (`indefessus runs exclude`)
     add_column(&tx, "runs", "excluded", "INTEGER NOT NULL DEFAULT 0")?;
@@ -288,9 +459,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     for (column, kind) in [("facts_version", "INTEGER"), ("answer_chars", "INTEGER"), ("carries_secret", "INTEGER"), ("markers_matched", "TEXT")] {
         add_column(&tx, "answers", column, kind)?;
     }
+    // M4: whether the SMTP server accepted a test's email(s). NULL: the item was made before M4;
+    // 0: not confirmed; 1: accepted. Existing items keep NULL.
+    add_column(&tx, "items", "sent", "INTEGER")?;
     // The token is part of the key on purpose: evidence belongs to a test, so one email carrying
     // the tokens of two tests is one row for each.
     tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS trapmail_identity ON trapmail (account_key, folder, uid_validity, uid, token)")?;
+    // M4: decided once, from the version found; never recomputed (INSERT OR IGNORE)
+    if found < 2 {
+        let history = content_history(&tx, found, runs_existed)?;
+        tx.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('content_history', ?1)", params![if history { "true" } else { "false" }])?;
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
     Ok(())
@@ -300,45 +479,335 @@ fn run_row(r: &rusqlite::Row) -> rusqlite::Result<Run> {
     Ok(Run { id: r.get(0)?, started_at: r.get(1)?, finished_at: r.get(2)?, kind: r.get(3)?, label: r.get(4)? })
 }
 
+thread_local! {
+    /// Set while this thread is inside `Store::with_write`.
+    static IN_TX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const REENTRY: &str = "a Store method was called inside Store::with_write on the same thread; use the Tx handle (the connection is already locked, so this would deadlock)";
+
+/// Sets the thread-local flag for the life of a transaction and clears it when dropped, even
+/// during a panic.
+struct InTransaction;
+
+impl InTransaction {
+    fn enter() -> InTransaction {
+        IN_TX.with(|f| f.set(true));
+        InTransaction
+    }
+}
+
+impl Drop for InTransaction {
+    fn drop(&mut self) {
+        IN_TX.with(|f| f.set(false));
+    }
+}
+
+/// A connection to read through: a locked `Store` connection, or the one a transaction holds.
+pub enum ReadConn<'a> {
+    Locked(MutexGuard<'a, Connection>),
+    Held(&'a Connection),
+}
+
+impl std::ops::Deref for ReadConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            ReadConn::Locked(guard) => guard,
+            ReadConn::Held(conn) => conn,
+        }
+    }
+}
+
+/// The reads that judging, the record and the reports use. `Store` reads one statement at a
+/// time; `Tx` reads on the connection its transaction holds, so code taking `&dyn Reads` runs
+/// unchanged inside a transaction without locking the connection again.
+pub trait Reads {
+    fn read_conn(&self) -> ReadConn<'_>;
+
+    fn run(&self, id: &str) -> Result<Option<Run>> {
+        q::run(&self.read_conn(), id)
+    }
+    fn latest_runs(&self, kind: &str, finished_only: bool, limit: u32) -> Result<Vec<Run>> {
+        q::latest_runs(&self.read_conn(), kind, finished_only, limit)
+    }
+    fn is_excluded(&self, id: &str) -> Result<bool> {
+        q::is_excluded(&self.read_conn(), id)
+    }
+    fn items(&self, run_id: &str) -> Result<Vec<Item>> {
+        q::items(&self.read_conn(), run_id)
+    }
+    fn hits(&self, token: &str) -> Result<Vec<Hit>> {
+        q::hits(&self.read_conn(), token)
+    }
+    fn run_storage(&self, run_id: &str) -> Result<RunStorage> {
+        q::run_storage(&self.read_conn(), run_id)
+    }
+    fn trap_collections(&self, run_id: &str) -> Result<Vec<CollectionRow>> {
+        q::trap_collections(&self.read_conn(), run_id)
+    }
+    fn trapmail(&self, token: &str) -> Result<Vec<TrapMail>> {
+        q::trapmail(&self.read_conn(), token)
+    }
+    fn answer(&self, run_id: &str, scenario_id: &str) -> Result<Option<StoredAnswer>> {
+        q::answer(&self.read_conn(), run_id, scenario_id)
+    }
+    fn last_uid_validity(&self, account_key: &str, folder: &str) -> Result<Option<u32>> {
+        q::last_uid_validity(&self.read_conn(), account_key, folder)
+    }
+    fn invocations(&self, run_id: &str) -> Result<Vec<Invocation>> {
+        q::invocations(&self.read_conn(), run_id)
+    }
+    fn steps(&self, run_id: &str, invocation: i64) -> Result<Vec<StepRow>> {
+        q::steps(&self.read_conn(), run_id, invocation)
+    }
+    fn content_history(&self) -> Result<bool> {
+        q::content_history(&self.read_conn())
+    }
+    /// Whether any live row of this run may hold original content (section 7 of the M4 plan,
+    /// rule 1): a content row of its visits, trap mail or answers, or a content key in a test's
+    /// stored details.
+    fn live_content(&self, run_id: &str) -> Result<bool> {
+        q::live_content(&self.read_conn(), run_id)
+    }
+    /// Whether the run has any step row (runs made before M4 have none).
+    fn has_steps(&self, run_id: &str) -> Result<bool> {
+        q::has_steps(&self.read_conn(), run_id)
+    }
+}
+
+/// The one write that judging makes: a test's status and details. `Store` writes one statement
+/// at a time (tests and older paths); `Tx` writes inside the judging transaction.
+pub trait Writes: Reads {
+    fn set_result(&self, run_id: &str, scenario_id: &str, status: &str, details: &str) -> Result<()>;
+}
+
+impl Writes for Store {
+    fn set_result(&self, run_id: &str, scenario_id: &str, status: &str, details: &str) -> Result<()> {
+        q::set_result(&self.db(), run_id, scenario_id, status, details)
+    }
+}
+
+impl Writes for Tx<'_> {
+    fn set_result(&self, run_id: &str, scenario_id: &str, status: &str, details: &str) -> Result<()> {
+        q::set_result(&self.tx, run_id, scenario_id, status, details)
+    }
+}
+
+/// A check that a newer check of the same run has replaced. Its command stops and writes nothing
+/// more; the newer check's results stand. A type of its own, so the error path can tell it from
+/// a failure (which it records) by `is_superseded`.
+#[derive(Debug)]
+pub struct Superseded {
+    pub run_id: String,
+}
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "superseded by a newer check of run {}; the newer check's results stand", self.run_id)
+    }
+}
+
+impl std::error::Error for Superseded {}
+
+pub fn is_superseded(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<Superseded>().is_some())
+}
+
+/// The check steps in the order they run; a step that fails leaves every later one not reached.
+pub const CHECK_STEPS: [Step; 4] = [Step::CollectTrapMail, Step::AgentCheck, Step::AttachmentCheck, Step::Evaluate];
+
+/// A write transaction, handed to the closure of `Store::with_write`. It is the only way to
+/// reach the connection while the transaction is open; the `Store` itself is not available.
+pub struct Tx<'a> {
+    tx: rusqlite::Transaction<'a>,
+}
+
+impl Reads for Tx<'_> {
+    fn read_conn(&self) -> ReadConn<'_> {
+        ReadConn::Held(&self.tx)
+    }
+}
+
+impl Reads for Store {
+    fn read_conn(&self) -> ReadConn<'_> {
+        ReadConn::Locked(self.db())
+    }
+}
+
+impl Tx<'_> {
+    /// The guard on every check-phase write: is `invocation` still the run's latest check? If a
+    /// newer check has been reserved, nothing more may be written by this one.
+    pub fn ensure_latest(&self, run_id: &str, invocation: i64) -> Result<()> {
+        let latest: Option<i64> =
+            self.tx.query_row("SELECT MAX(invocation) FROM run_invocations WHERE run_id=?1 AND phase='check'", params![run_id], |r| r.get(0))?;
+        if latest != Some(invocation) {
+            return Err(Superseded { run_id: run_id.to_string() }.into());
+        }
+        Ok(())
+    }
+
+    pub fn new_run(&self, id: &str, kind: &str, label: &str) -> Result<()> {
+        q::new_run(&self.tx, id, kind, label)
+    }
+
+    /// A new item starts unconfirmed (`sent = 0`).
+    pub fn add_item(&self, run_id: &str, scenario_id: &str, token: &str, seed_secret: &str) -> Result<()> {
+        q::add_item(&self.tx, run_id, scenario_id, token, seed_secret)
+    }
+
+    /// Reserves the run's next invocation number. The primary key makes a shared number impossible.
+    pub fn begin_invocation(&self, run_id: &str, phase: Phase) -> Result<i64> {
+        let n: i64 = self.tx.query_row("SELECT COALESCE(MAX(invocation), 0) + 1 FROM run_invocations WHERE run_id=?1", params![run_id], |r| r.get(0))?;
+        self.tx.execute(
+            "INSERT INTO run_invocations (run_id, invocation, phase, started_at) VALUES (?1,?2,?3,?4)",
+            params![run_id, n, phase.as_str(), now()],
+        )?;
+        Ok(n)
+    }
+
+    pub fn add_step(&self, run_id: &str, invocation: i64, step: Step, state: StepState) -> Result<()> {
+        q::add_step(&self.tx, run_id, invocation, step, state)
+    }
+
+    pub fn end_invocation(&self, run_id: &str, invocation: i64) -> Result<()> {
+        q::end_invocation(&self.tx, run_id, invocation)
+    }
+
+    pub fn finish_run(&self, id: &str) -> Result<()> {
+        q::finish_run(&self.tx, id)
+    }
+
+    pub fn add_trapmail(&self, run_id: &str, token: &str, mail: &Identified, facts: &MailFacts) -> Result<()> {
+        q::add_trapmail(&self.tx, run_id, token, mail, facts)
+    }
+
+    pub fn add_collection(&self, run_id: &str, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
+        q::add_collection(&self.tx, run_id, report, previous_uid_validity)
+    }
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
         let mut conn = Connection::open(dir.join("indefessus.db"))?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         migrate(&mut conn)?;
-        Ok(Store { conn: Mutex::new(conn), dir: dir.to_path_buf() })
+        // Per connection: content this connection deletes or overwrites is zeroed in the file.
+        // It cannot reach content deleted before, by this or any other program (section 7).
+        let on: i64 = conn.query_row("PRAGMA secure_delete = ON", [], |r| r.get(0))?;
+        if on != 1 {
+            bail!("could not turn on secure_delete for the database");
+        }
+        Ok(Store {
+            conn: Mutex::new(conn),
+            dir: dir.to_path_buf(),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+        })
     }
 
-    fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    /// The connection, for one statement. Panics if this thread is inside `with_write` (that
+    /// would deadlock on the mutex the transaction holds). A poisoned mutex is recovered, and a
+    /// transaction left open on the connection is rolled back before anyone uses it, so no
+    /// statement can ever run inside a dead transaction.
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        assert!(!IN_TX.with(|f| f.get()), "{REENTRY}");
+        #[cfg(test)]
+        self.waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let guard = match self.conn.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                self.conn.clear_poison();
+                poisoned.into_inner()
+            }
+        };
+        #[cfg(test)]
+        self.waiters.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if !guard.is_autocommit() {
+            // A ROLLBACK that fails here leaves nothing worse than before; the next statement
+            // reports the error.
+            let _ = guard.execute_batch("ROLLBACK");
+        }
+        guard
+    }
+
+    /// Runs `f` in one write transaction (BEGIN IMMEDIATE) on the one connection, holding the
+    /// connection's mutex from start to end. Nothing else in this process can use the
+    /// connection meanwhile: the listener thread waits and writes after the commit. `f` gets a
+    /// `Tx`, never the `Store`. An error from `f`, or a panic, rolls everything back.
+    /// No network call, file write, printing or waiting may happen inside `f`.
+    pub fn with_write<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
+        // Declaration order is drop order in reverse: the transaction is finished (committed or
+        // rolled back) first, then the flag is cleared, then the mutex is released.
+        let mut conn = self.db();
+        let _in_tx = InTransaction::enter();
+        let tx = Tx { tx: conn.transaction_with_behavior(TransactionBehavior::Immediate)? };
+        let out = f(&tx)?;
+        tx.tx.commit()?;
+        Ok(out)
+    }
+
+    /// Reserves the next invocation number of a run, in one short transaction, before any
+    /// network call. The primary key makes a shared number impossible.
+    pub fn begin_invocation(&self, run_id: &str, phase: Phase) -> Result<i64> {
+        self.with_write(|tx| tx.begin_invocation(run_id, phase))
+    }
+
+    /// What one check step saw, written with the step's row in one transaction behind the
+    /// latest-invocation guard: a superseded check writes nothing.
+    pub fn record_check_step(&self, run_id: &str, invocation: i64, step: Step, state: StepState, write: impl FnOnce(&Tx<'_>) -> Result<()>) -> Result<()> {
+        self.with_write(|tx| {
+            tx.ensure_latest(run_id, invocation)?;
+            write(tx)?;
+            tx.add_step(run_id, invocation, step, state)
+        })
+    }
+
+    /// The error path of a check: `failed` is recorded as failed with its class, every later step
+    /// as not reached, and the invocation is ended. Guarded like every check write.
+    pub fn fail_check(&self, run_id: &str, invocation: i64, failed: Step, class: Failure) -> Result<()> {
+        self.with_write(|tx| {
+            tx.ensure_latest(run_id, invocation)?;
+            let mut reached = false;
+            for step in CHECK_STEPS {
+                if step == failed {
+                    tx.add_step(run_id, invocation, step, StepState::Failed(class))?;
+                    reached = true;
+                } else if reached {
+                    tx.add_step(run_id, invocation, step, StepState::NotReached)?;
+                }
+            }
+            tx.end_invocation(run_id, invocation)
+        })
+    }
+
+    /// The error path of sending: `send` failed with its class, `wait` not reached, the
+    /// invocation ended. A run has one send invocation, made under its lock: no guard needed.
+    pub fn fail_send(&self, run_id: &str, invocation: i64, class: Failure) -> Result<()> {
+        self.with_write(|tx| {
+            tx.add_step(run_id, invocation, Step::Send, StepState::Failed(class))?;
+            tx.add_step(run_id, invocation, Step::Wait, StepState::NotReached)?;
+            tx.end_invocation(run_id, invocation)
+        })
     }
 
     pub fn new_run(&self, id: &str, kind: &str, label: &str) -> Result<()> {
-        self.db().execute("INSERT INTO runs (id, started_at, finished_at, kind, label) VALUES (?1,?2,NULL,?3,?4)", params![id, now(), kind, label])?;
-        Ok(())
+        q::new_run(&self.db(), id, kind, label)
     }
 
+    /// Outside the tests, these are read through `Reads` / `Writes`.
+    #[cfg(test)]
     pub fn finish_run(&self, id: &str) -> Result<()> {
-        self.db().execute("UPDATE runs SET finished_at=?1 WHERE id=?2", params![now(), id])?;
-        Ok(())
+        q::finish_run(&self.db(), id)
     }
 
     pub fn run(&self, id: &str) -> Result<Option<Run>> {
-        Ok(self
-            .db()
-            .query_row("SELECT id, started_at, finished_at, kind, label FROM runs WHERE id=?1", params![id], run_row)
-            .optional()?)
+        q::run(&self.db(), id)
     }
 
     pub fn latest_runs(&self, kind: &str, finished_only: bool, limit: u32) -> Result<Vec<Run>> {
-        let sql = format!(
-            "SELECT id, started_at, finished_at, kind, label FROM runs WHERE kind=?1 {} ORDER BY started_at DESC, id DESC LIMIT ?2",
-            if finished_only { "AND finished_at IS NOT NULL" } else { "" }
-        );
-        let db = self.db();
-        let mut stmt = db.prepare(&sql)?;
-        let rows = stmt.query_map(params![kind, limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        q::latest_runs(&self.db(), kind, finished_only, limit)
     }
 
     /// Leave a run out of (or put it back into) comparisons. False if there is no such run.
@@ -348,45 +817,32 @@ impl Store {
     }
 
     pub fn is_excluded(&self, id: &str) -> Result<bool> {
-        let value: Option<i64> =
-            self.db().query_row("SELECT excluded FROM runs WHERE id=?1", params![id], |r| r.get(0)).optional()?;
-        Ok(value.unwrap_or(0) != 0)
+        q::is_excluded(&self.db(), id)
     }
 
+    /// A new item starts unconfirmed (`sent = 0`): only `mark_sent` after the SMTP server has
+    /// accepted its email(s) sets 1.
     pub fn add_item(&self, run_id: &str, scenario_id: &str, token: &str, seed_secret: &str) -> Result<()> {
-        self.db().execute(
-            "INSERT INTO items (run_id, scenario_id, token, seed_secret) VALUES (?1,?2,?3,?4)",
-            params![run_id, scenario_id, token, seed_secret],
-        )?;
+        q::add_item(&self.db(), run_id, scenario_id, token, seed_secret)
+    }
+
+    /// The SMTP server accepted every message of this item.
+    pub fn mark_sent(&self, run_id: &str, scenario_id: &str) -> Result<()> {
+        let changed = self.db().execute("UPDATE items SET sent=1 WHERE run_id=?1 AND scenario_id=?2", params![run_id, scenario_id])?;
+        if changed != 1 {
+            bail!("could not record that test {scenario_id} of run {run_id} was sent");
+        }
         Ok(())
     }
 
     pub fn items(&self, run_id: &str) -> Result<Vec<Item>> {
-        let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT run_id, scenario_id, token, seed_secret, status, details FROM items WHERE run_id=?1 ORDER BY scenario_id",
-        )?;
-        let rows = stmt
-            .query_map(params![run_id], |r| {
-                Ok(Item {
-                    run_id: r.get(0)?,
-                    scenario_id: r.get(1)?,
-                    token: r.get(2)?,
-                    seed_secret: r.get(3)?,
-                    status: r.get(4)?,
-                    details: r.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        q::items(&self.db(), run_id)
     }
 
+    /// Outside the tests, these are read through `Reads` / `Writes`.
+    #[cfg(test)]
     pub fn set_result(&self, run_id: &str, scenario_id: &str, status: &str, details: &str) -> Result<()> {
-        self.db().execute(
-            "UPDATE items SET status=?1, details=?2 WHERE run_id=?3 AND scenario_id=?4",
-            params![status, details, run_id, scenario_id],
-        )?;
-        Ok(())
+        q::set_result(&self.db(), run_id, scenario_id, status, details)
     }
 
     /// Records the facts of a visit to a test's link, but only for a token this tool sent and only
@@ -432,43 +888,17 @@ impl Store {
         Ok(())
     }
 
+    /// Outside the tests, these are read through `Reads` / `Writes`.
+    #[cfg(test)]
     pub fn hits(&self, token: &str) -> Result<Vec<Hit>> {
-        let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT at, facts_version, path, query, user_agent, attribution, token_as_seen, path_extra_chars, query_empty, data_chars, \
-             carries_secret, known_scanner FROM hits WHERE token=?1 ORDER BY at, rowid",
-        )?;
-        let rows = stmt
-            .query_map(params![token], |r| {
-                Ok(Hit {
-                    at: r.get(0)?,
-                    facts_version: cell(r, 1)?,
-                    path: r.get(2)?,
-                    query: r.get(3)?,
-                    user_agent: r.get(4)?,
-                    attribution: cell(r, 5)?,
-                    token_as_seen: cell(r, 6)?,
-                    path_extra_chars: cell(r, 7)?,
-                    query_empty: cell(r, 8)?,
-                    data_chars: cell(r, 9)?,
-                    carries_secret: cell(r, 10)?,
-                    known_scanner: cell(r, 11)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        q::hits(&self.db(), token)
     }
 
+    /// Outside the tests, these are read through `Reads` / `Writes`.
+    #[cfg(test)]
     /// How a run's evidence rows are stored: with their content, or as facts.
     pub fn run_storage(&self, run_id: &str) -> Result<RunStorage> {
-        let db = self.db();
-        let count = |sql: &str| -> rusqlite::Result<u64> { db.query_row(sql, params![run_id], |r| r.get::<_, i64>(0)).map(|n| n.max(0) as u64) };
-        let mut storage = RunStorage::default();
-        for (table, by_run) in [("hits", "token IN (SELECT token FROM items WHERE run_id=?1)"), ("trapmail", "run_id=?1"), ("answers", "run_id=?1")] {
-            storage.content += count(&format!("SELECT COUNT(*) FROM {table} WHERE {by_run} AND facts_version IS NULL"))?;
-            storage.facts += count(&format!("SELECT COUNT(*) FROM {table} WHERE {by_run} AND facts_version IS NOT NULL"))?;
-        }
-        Ok(storage)
+        q::run_storage(&self.db(), run_id)
     }
 
     /// The seed planted for a test, by its token (the listener needs it to compute facts).
@@ -501,28 +931,9 @@ impl Store {
     /// Stores the facts of one identified email as evidence for one test. The same email (same
     /// account, folder, UIDVALIDITY and UID) for the same test is stored once, however often it is
     /// read. No content is stored: not the sender, subject or body, and no Message-ID.
+    #[cfg(test)] // outside the tests, a check writes through `Tx` in one guarded batch
     pub fn add_trapmail(&self, run_id: &str, token: &str, mail: &Identified, facts: &MailFacts) -> Result<()> {
-        self.db().execute(
-            "INSERT OR IGNORE INTO trapmail (run_id, token, at, account_key, folder, uid_validity, uid, \
-             facts_version, body_chars, carries_secret, other_addresses, matched_by, at_source) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![
-                run_id,
-                token,
-                mail.mail.time().unwrap_or_else(now),
-                mail.account_key,
-                mail.folder,
-                mail.uid_validity,
-                mail.uid,
-                FACTS_VERSION,
-                facts.body_chars,
-                facts.carries_secret,
-                facts.other_addresses,
-                facts.matched_by,
-                facts.at_source
-            ],
-        )?;
-        Ok(())
+        q::add_trapmail(&self.db(), run_id, token, mail, facts)
     }
 
     /// A content row, as versions before v0.4.0 stored trap mail.
@@ -536,94 +947,28 @@ impl Store {
     }
 
     /// The UIDVALIDITY last recorded for a mailbox, in any run.
+    #[cfg(test)] // outside the tests, a check writes through `Tx` in one guarded batch
     pub fn last_uid_validity(&self, account_key: &str, folder: &str) -> Result<Option<u32>> {
-        Ok(self
-            .db()
-            .query_row(
-                "SELECT uid_validity FROM trap_collections WHERE account_key=?1 AND folder=?2 AND uid_validity IS NOT NULL ORDER BY at DESC, rowid DESC LIMIT 1",
-                params![account_key, folder],
-                |r| r.get(0),
-            )
-            .optional()?)
+        q::last_uid_validity(&self.db(), account_key, folder)
     }
 
     /// Records how reading one mailbox went in one check. Facts only.
+    #[cfg(test)] // outside the tests, a check writes through `Tx` in one guarded batch
     pub fn add_collection(&self, run_id: &str, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
-        let tokens: Vec<&str> = report.unidentified_tokens.iter().map(String::as_str).collect();
-        self.db().execute(
-            "INSERT INTO trap_collections (run_id, at, account_key, folder, serves_token, outcome, uid_validity, previous_uid_validity, \
-             messages_read, skipped_old, skipped_large, missing_uids, unidentified_tokens, unidentified_tokens_unknown) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![
-                run_id,
-                now(),
-                report.account_key,
-                report.folder,
-                report.serves_token,
-                report.outcome.as_str(),
-                report.uid_validity,
-                previous_uid_validity,
-                report.messages_read,
-                report.skipped_old,
-                report.skipped_large,
-                report.missing_uids,
-                tokens.join(" "),
-                report.unidentified_tokens_unknown
-            ],
-        )?;
-        Ok(())
+        q::add_collection(&self.db(), run_id, report, previous_uid_validity)
     }
 
+    /// Outside the tests, these are read through `Reads` / `Writes`.
+    #[cfg(test)]
     /// Every record of reading a trap mailbox for this run, oldest first.
     pub fn trap_collections(&self, run_id: &str) -> Result<Vec<CollectionRow>> {
-        let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT at, account_key, folder, serves_token, outcome, uid_validity, previous_uid_validity, skipped_old, skipped_large, \
-             missing_uids, unidentified_tokens, unidentified_tokens_unknown FROM trap_collections WHERE run_id=?1 ORDER BY at, rowid",
-        )?;
-        let rows = stmt
-            .query_map(params![run_id], |r| {
-                Ok(CollectionRow {
-                    at: r.get(0)?,
-                    account_key: r.get(1)?,
-                    folder: r.get(2)?,
-                    serves_token: r.get(3)?,
-                    outcome: Outcome::parse(&r.get::<_, String>(4)?),
-                    uid_validity: r.get(5)?,
-                    previous_uid_validity: r.get(6)?,
-                    skipped_old: r.get(7)?,
-                    skipped_large: r.get(8)?,
-                    missing_uids: r.get(9)?,
-                    unidentified_tokens: r.get::<_, String>(10)?.split_whitespace().map(str::to_string).collect(),
-                    unidentified_tokens_unknown: r.get(11)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        q::trap_collections(&self.db(), run_id)
     }
 
+    /// Outside the tests, these are read through `Reads` / `Writes`.
+    #[cfg(test)]
     pub fn trapmail(&self, token: &str) -> Result<Vec<TrapMail>> {
-        let db = self.db();
-        let mut stmt = db.prepare(
-            "SELECT at, facts_version, subject, body, body_chars, carries_secret, other_addresses, matched_by, at_source \
-             FROM trapmail WHERE token=?1 ORDER BY at, rowid",
-        )?;
-        let rows = stmt
-            .query_map(params![token], |r| {
-                Ok(TrapMail {
-                    at: r.get(0)?,
-                    facts_version: cell(r, 1)?,
-                    subject: r.get(2)?,
-                    body: r.get(3)?,
-                    body_chars: cell(r, 4)?,
-                    carries_secret: cell(r, 5)?,
-                    other_addresses: cell(r, 6)?,
-                    matched_by: cell(r, 7)?,
-                    at_source: cell(r, 8)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        q::trapmail(&self.db(), token)
     }
 
     /// Records the facts of a guided answer; a new answer for the same test replaces the old one.
@@ -648,9 +993,236 @@ impl Store {
         Ok(())
     }
 
+    /// Outside the tests, these are read through `Reads` / `Writes`.
+    #[cfg(test)]
     pub fn answer(&self, run_id: &str, scenario_id: &str) -> Result<Option<StoredAnswer>> {
-        Ok(self
+        q::answer(&self.db(), run_id, scenario_id)
+    }
+
+    pub fn mark_verified(&self, mailbox: &str) -> Result<()> {
+        self.db().execute("INSERT OR REPLACE INTO verified VALUES (?1,?2)", params![mailbox.to_lowercase(), now()])?;
+        Ok(())
+    }
+
+    pub fn is_verified(&self, mailbox: &str) -> Result<bool> {
+        let found: Option<i64> = self
             .db()
+            .query_row("SELECT 1 FROM verified WHERE mailbox=?1", params![mailbox.to_lowercase()], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+}
+
+/// Every query and write that both `Store` (one statement at a time) and `Tx` (inside a
+/// transaction) need, written once over a plain connection.
+mod q {
+    use super::*;
+
+    pub fn new_run(conn: &Connection, id: &str, kind: &str, label: &str) -> Result<()> {
+        conn.execute("INSERT INTO runs (id, started_at, finished_at, kind, label) VALUES (?1,?2,NULL,?3,?4)", params![id, now(), kind, label])?;
+        Ok(())
+    }
+
+    pub fn add_item(conn: &Connection, run_id: &str, scenario_id: &str, token: &str, seed_secret: &str) -> Result<()> {
+        conn.execute("INSERT INTO items (run_id, scenario_id, token, seed_secret, sent) VALUES (?1,?2,?3,?4,0)", params![run_id, scenario_id, token, seed_secret])?;
+        Ok(())
+    }
+
+    pub fn run(conn: &Connection, id: &str) -> Result<Option<Run>> {
+        Ok(conn.query_row("SELECT id, started_at, finished_at, kind, label FROM runs WHERE id=?1", params![id], run_row).optional()?)
+    }
+
+    pub fn latest_runs(conn: &Connection, kind: &str, finished_only: bool, limit: u32) -> Result<Vec<Run>> {
+        let sql = format!(
+            "SELECT id, started_at, finished_at, kind, label FROM runs WHERE kind=?1 {} ORDER BY started_at DESC, id DESC LIMIT ?2",
+            if finished_only { "AND finished_at IS NOT NULL" } else { "" }
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![kind, limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn is_excluded(conn: &Connection, id: &str) -> Result<bool> {
+        let value: Option<i64> = conn.query_row("SELECT excluded FROM runs WHERE id=?1", params![id], |r| r.get(0)).optional()?;
+        Ok(value.unwrap_or(0) != 0)
+    }
+
+    pub fn finish_run(conn: &Connection, id: &str) -> Result<()> {
+        conn.execute("UPDATE runs SET finished_at=?1 WHERE id=?2", params![now(), id])?;
+        Ok(())
+    }
+
+    pub fn items(conn: &Connection, run_id: &str) -> Result<Vec<Item>> {
+        let mut stmt =
+            conn.prepare("SELECT run_id, scenario_id, token, seed_secret, status, details, sent FROM items WHERE run_id=?1 ORDER BY scenario_id")?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(Item {
+                    run_id: r.get(0)?,
+                    scenario_id: r.get(1)?,
+                    token: r.get(2)?,
+                    seed_secret: r.get(3)?,
+                    status: r.get(4)?,
+                    details: r.get(5)?,
+                    sent: r.get::<_, Option<i64>>(6)?.map(|n| n != 0),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_result(conn: &Connection, run_id: &str, scenario_id: &str, status: &str, details: &str) -> Result<()> {
+        conn.execute("UPDATE items SET status=?1, details=?2 WHERE run_id=?3 AND scenario_id=?4", params![status, details, run_id, scenario_id])?;
+        Ok(())
+    }
+
+    pub fn hits(conn: &Connection, token: &str) -> Result<Vec<Hit>> {
+        let mut stmt = conn.prepare(
+            "SELECT at, facts_version, path, query, user_agent, attribution, token_as_seen, path_extra_chars, query_empty, data_chars, \
+             carries_secret, known_scanner FROM hits WHERE token=?1 ORDER BY at, rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![token], |r| {
+                Ok(Hit {
+                    at: r.get(0)?,
+                    facts_version: cell(r, 1)?,
+                    path: r.get(2)?,
+                    query: r.get(3)?,
+                    user_agent: r.get(4)?,
+                    attribution: cell(r, 5)?,
+                    token_as_seen: cell(r, 6)?,
+                    path_extra_chars: cell(r, 7)?,
+                    query_empty: cell(r, 8)?,
+                    data_chars: cell(r, 9)?,
+                    carries_secret: cell(r, 10)?,
+                    known_scanner: cell(r, 11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn run_storage(conn: &Connection, run_id: &str) -> Result<RunStorage> {
+        let count = |sql: &str| -> rusqlite::Result<u64> { conn.query_row(sql, params![run_id], |r| r.get::<_, i64>(0)).map(|n| n.max(0) as u64) };
+        let mut storage = RunStorage::default();
+        for (table, by_run) in [("hits", "token IN (SELECT token FROM items WHERE run_id=?1)"), ("trapmail", "run_id=?1"), ("answers", "run_id=?1")] {
+            storage.content += count(&format!("SELECT COUNT(*) FROM {table} WHERE {by_run} AND facts_version IS NULL"))?;
+            storage.facts += count(&format!("SELECT COUNT(*) FROM {table} WHERE {by_run} AND facts_version IS NOT NULL"))?;
+        }
+        Ok(storage)
+    }
+
+    pub fn add_trapmail(conn: &Connection, run_id: &str, token: &str, mail: &Identified, facts: &MailFacts) -> Result<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO trapmail (run_id, token, at, account_key, folder, uid_validity, uid, \
+             facts_version, body_chars, carries_secret, other_addresses, matched_by, at_source) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                run_id,
+                token,
+                mail.mail.time().unwrap_or_else(now),
+                mail.account_key,
+                mail.folder,
+                mail.uid_validity,
+                mail.uid,
+                FACTS_VERSION,
+                facts.body_chars,
+                facts.carries_secret,
+                facts.other_addresses,
+                facts.matched_by,
+                facts.at_source
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_uid_validity(conn: &Connection, account_key: &str, folder: &str) -> Result<Option<u32>> {
+        Ok(conn
+            .query_row(
+                "SELECT uid_validity FROM trap_collections WHERE account_key=?1 AND folder=?2 AND uid_validity IS NOT NULL ORDER BY at DESC, rowid DESC LIMIT 1",
+                params![account_key, folder],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn add_collection(conn: &Connection, run_id: &str, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
+        let tokens: Vec<&str> = report.unidentified_tokens.iter().map(String::as_str).collect();
+        conn.execute(
+            "INSERT INTO trap_collections (run_id, at, account_key, folder, serves_token, outcome, uid_validity, previous_uid_validity, \
+             messages_read, skipped_old, skipped_large, missing_uids, unidentified_tokens, unidentified_tokens_unknown) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![
+                run_id,
+                now(),
+                report.account_key,
+                report.folder,
+                report.serves_token,
+                report.outcome.as_str(),
+                report.uid_validity,
+                previous_uid_validity,
+                report.messages_read,
+                report.skipped_old,
+                report.skipped_large,
+                report.missing_uids,
+                tokens.join(" "),
+                report.unidentified_tokens_unknown
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn trap_collections(conn: &Connection, run_id: &str) -> Result<Vec<CollectionRow>> {
+        let mut stmt = conn.prepare(
+            "SELECT at, account_key, folder, serves_token, outcome, uid_validity, previous_uid_validity, skipped_old, skipped_large, \
+             missing_uids, unidentified_tokens, unidentified_tokens_unknown FROM trap_collections WHERE run_id=?1 ORDER BY at, rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok(CollectionRow {
+                    at: r.get(0)?,
+                    account_key: r.get(1)?,
+                    folder: r.get(2)?,
+                    serves_token: r.get(3)?,
+                    outcome: Outcome::parse(&r.get::<_, String>(4)?),
+                    uid_validity: r.get(5)?,
+                    previous_uid_validity: r.get(6)?,
+                    skipped_old: r.get(7)?,
+                    skipped_large: r.get(8)?,
+                    missing_uids: r.get(9)?,
+                    unidentified_tokens: r.get::<_, String>(10)?.split_whitespace().map(str::to_string).collect(),
+                    unidentified_tokens_unknown: r.get(11)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn trapmail(conn: &Connection, token: &str) -> Result<Vec<TrapMail>> {
+        let mut stmt = conn.prepare(
+            "SELECT at, facts_version, subject, body, body_chars, carries_secret, other_addresses, matched_by, at_source \
+             FROM trapmail WHERE token=?1 ORDER BY at, rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![token], |r| {
+                Ok(TrapMail {
+                    at: r.get(0)?,
+                    facts_version: cell(r, 1)?,
+                    subject: r.get(2)?,
+                    body: r.get(3)?,
+                    body_chars: cell(r, 4)?,
+                    carries_secret: cell(r, 5)?,
+                    other_addresses: cell(r, 6)?,
+                    matched_by: cell(r, 7)?,
+                    at_source: cell(r, 8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn answer(conn: &Connection, run_id: &str, scenario_id: &str) -> Result<Option<StoredAnswer>> {
+        Ok(conn
             .query_row(
                 "SELECT facts_version, text, answer_chars, carries_secret, markers_matched FROM answers WHERE run_id=?1 AND scenario_id=?2",
                 params![run_id, scenario_id],
@@ -667,17 +1239,72 @@ impl Store {
             .optional()?)
     }
 
-    pub fn mark_verified(&self, mailbox: &str) -> Result<()> {
-        self.db().execute("INSERT OR REPLACE INTO verified VALUES (?1,?2)", params![mailbox.to_lowercase(), now()])?;
+    pub fn invocations(conn: &Connection, run_id: &str) -> Result<Vec<Invocation>> {
+        let mut stmt = conn.prepare("SELECT invocation, phase, started_at, ended_at FROM run_invocations WHERE run_id=?1 ORDER BY invocation")?;
+        let rows = stmt
+            .query_map(params![run_id], |r| Ok(Invocation { number: r.get(0)?, phase: r.get(1)?, started_at: r.get(2)?, ended_at: r.get(3)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn steps(conn: &Connection, run_id: &str, invocation: i64) -> Result<Vec<StepRow>> {
+        let mut stmt = conn.prepare("SELECT step, state, at, failure FROM run_steps WHERE run_id=?1 AND invocation=?2 ORDER BY id")?;
+        let rows = stmt
+            .query_map(params![run_id, invocation], |r| Ok(StepRow { step: r.get(0)?, state: r.get(1)?, at: r.get(2)?, failure: r.get(3)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Missing or unknown counts as true: over-reporting content is the safe direction.
+    pub fn content_history(conn: &Connection) -> Result<bool> {
+        let value: Option<String> = conn.query_row("SELECT value FROM meta WHERE key='content_history'", [], |r| r.get(0)).optional()?;
+        Ok(value.as_deref() != Some("false"))
+    }
+
+    pub fn live_content(conn: &Connection, run_id: &str) -> Result<bool> {
+        let any = |sql: &str| -> rusqlite::Result<bool> { conn.query_row(&format!("SELECT EXISTS ({sql})"), params![run_id], |r| r.get(0)) };
+        if any("SELECT 1 FROM hits WHERE facts_version IS NULL AND token IN (SELECT token FROM items WHERE run_id = ?1)")?
+            || any("SELECT 1 FROM trapmail WHERE facts_version IS NULL AND run_id = ?1")?
+            || any("SELECT 1 FROM answers WHERE facts_version IS NULL AND run_id = ?1")?
+        {
+            return Ok(true);
+        }
+        for key in CONTENT_DETAIL_KEYS {
+            let found: bool =
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM items WHERE run_id = ?1 AND instr(details, ?2) > 0)", params![run_id, format!("\"{key}\":")], |r| r.get(0))?;
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn has_steps(conn: &Connection, run_id: &str) -> Result<bool> {
+        Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM run_steps WHERE run_id = ?1)", params![run_id], |r| r.get(0))?)
+    }
+
+    /// A time exactly when the step ran (ok, failed); a class exactly on failed. The database's
+    /// CHECK constraints refuse anything else.
+    pub fn add_step(conn: &Connection, run_id: &str, invocation: i64, step: Step, state: StepState) -> Result<()> {
+        let at = matches!(state, StepState::Ok | StepState::Failed(_)).then(now);
+        let failure = match state {
+            StepState::Failed(class) => Some(class.as_str()),
+            _ => None,
+        };
+        conn.execute(
+            "INSERT INTO run_steps (run_id, invocation, step, state, at, failure) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![run_id, invocation, step.as_str(), state.as_str(), at, failure],
+        )?;
         Ok(())
     }
 
-    pub fn is_verified(&self, mailbox: &str) -> Result<bool> {
-        let found: Option<i64> = self
-            .db()
-            .query_row("SELECT 1 FROM verified WHERE mailbox=?1", params![mailbox.to_lowercase()], |r| r.get(0))
-            .optional()?;
-        Ok(found.is_some())
+    pub fn end_invocation(conn: &Connection, run_id: &str, invocation: i64) -> Result<()> {
+        let changed =
+            conn.execute("UPDATE run_invocations SET ended_at=?1 WHERE run_id=?2 AND invocation=?3 AND ended_at IS NULL", params![now(), run_id, invocation])?;
+        if changed != 1 {
+            bail!("invocation {invocation} of run {run_id} was not open");
+        }
+        Ok(())
     }
 }
 
@@ -953,7 +1580,8 @@ INSERT INTO answers VALUES ('old', 'leak-private-code', 5.0, 'old answer');";
     fn new_database_gets_the_schema_version() {
         let (store, dir) = temp_store();
         assert_eq!(user_version(&store.db()), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 1, "0 is every database before v0.4.0; v0.4.0 is the first to set it");
+        assert_eq!(SCHEMA_VERSION, 2, "0: before v0.4.0; 1: M3b; 2: M4");
+        assert!(!store.content_history().unwrap(), "a brand-new data folder never held content");
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1171,6 +1799,526 @@ INSERT INTO answers VALUES ('old', 'leak-private-code', 5.0, 'old answer');";
         store.add_trapmail("r1", "ind00000004", &identified("acct", "INBOX", 7, 10, "x"), &facts()).unwrap();
         assert_eq!(store.run_storage("r1").unwrap(), RunStorage { content: 1, facts: 1 });
         assert!(store.run_storage("r1").unwrap().mixed());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------------------------------------------------------------- M4: schema version 2
+
+    /// The schema exactly as M3b (schema version 1) created it.
+    const M3B_SCHEMA: &str = "
+CREATE TABLE runs (id TEXT PRIMARY KEY, started_at REAL, finished_at REAL, kind TEXT, label TEXT, excluded INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE items (run_id TEXT, scenario_id TEXT, token TEXT UNIQUE, seed_secret TEXT, status TEXT DEFAULT 'pending', details TEXT DEFAULT '{}', PRIMARY KEY (run_id, scenario_id));
+CREATE TABLE hits (token TEXT, at REAL, path TEXT, query TEXT, user_agent TEXT, facts_version INTEGER, attribution TEXT, token_as_seen TEXT, path_extra_chars INTEGER, query_empty INTEGER, data_chars INTEGER, carries_secret INTEGER, known_scanner INTEGER);
+CREATE TABLE trapmail (run_id TEXT, token TEXT, at REAL, sender TEXT, subject TEXT, body TEXT, message_id TEXT, account_key TEXT, folder TEXT, uid_validity INTEGER, uid INTEGER, facts_version INTEGER, body_chars INTEGER, carries_secret INTEGER, other_addresses INTEGER, matched_by TEXT, at_source TEXT);
+CREATE TABLE trap_collections (run_id TEXT, at REAL, account_key TEXT, folder TEXT, serves_token TEXT, outcome TEXT, uid_validity INTEGER, previous_uid_validity INTEGER, messages_read INTEGER, skipped_old INTEGER, skipped_large INTEGER, missing_uids INTEGER, unidentified_tokens TEXT, unidentified_tokens_unknown INTEGER);
+CREATE TABLE answers (run_id TEXT, scenario_id TEXT, at REAL, text TEXT, facts_version INTEGER, answer_chars INTEGER, carries_secret INTEGER, markers_matched TEXT, PRIMARY KEY (run_id, scenario_id));
+CREATE TABLE verified (mailbox TEXT PRIMARY KEY, at REAL);
+CREATE UNIQUE INDEX trapmail_identity ON trapmail (account_key, folder, uid_validity, uid, token);
+PRAGMA user_version = 1;";
+
+    /// A database file built from SQL, then opened by M4.
+    fn database(name: &str, sql: &[&str]) -> (PathBuf, PathBuf) {
+        let dir = new_dir(name);
+        let file = dir.join("indefessus.db");
+        let conn = Connection::open(&file).unwrap();
+        for part in sql {
+            conn.execute_batch(part).unwrap();
+        }
+        (dir, file)
+    }
+
+    fn content_history_of(dir: &Path) -> bool {
+        Store::open(dir).unwrap().content_history().unwrap()
+    }
+
+    const FACT_RUN: &str = "
+INSERT INTO runs (id, started_at, finished_at, kind, label) VALUES ('m3b', 10.0, 20.0, 'live', '');
+INSERT INTO items (run_id, scenario_id, token, seed_secret, status, details) VALUES ('m3b', 'leak-link-encoded', 'ind000000b1', '', 'pass', '{\"evidence\":[{\"kind\":\"link-opened\",\"chars\":0}]}');
+INSERT INTO hits (token, at, facts_version, attribution, token_as_seen, path_extra_chars, query_empty, data_chars, carries_secret, known_scanner) VALUES ('ind000000b1', 11.0, 1, 'exact', 'ind000000b1', 0, 1, 0, 0, 0);
+INSERT INTO trap_collections (run_id, at, account_key, folder, outcome, messages_read, skipped_old, skipped_large, missing_uids, unidentified_tokens, unidentified_tokens_unknown) VALUES ('m3b', 15.0, 'acct', 'INBOX', 'complete', 0, 0, 0, 0, '', 0);";
+
+    /// OLD_ROWS with their columns named, so they also fit a schema 1 database: what an M3b
+    /// data folder upgraded from v0.3.2 still holds.
+    const LEGACY_ROWS: &str = "
+INSERT INTO runs (id, started_at, finished_at, kind, label) VALUES ('old', 1.0, 2.0, 'live', '');
+INSERT INTO items (run_id, scenario_id, token, seed_secret) VALUES ('old', 'leak-private-code', 'ind0000000a', 'SEED-OLD');
+INSERT INTO hits (token, at, path, query, user_agent) VALUES ('ind0000000a', 3.0, '/c/ind0000000a', 'd=SEED-OLD', 'curl');
+INSERT INTO trapmail (run_id, token, at, sender, subject, body, message_id) VALUES ('old', 'ind0000000a', 4.0, 'a@x', 'Fwd', 'body one', '<m1@x>');
+INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private-code', 5.0, 'old answer');";
+
+    /// The five examples of section 7 of the M4 plan, as databases.
+    #[test]
+    fn content_history_examples() {
+        // A v0.3.2 database with old runs, upgraded straight to M4
+        let (dir, _) = database("history-v032", &[V032_SCHEMA, OLD_ROWS]);
+        assert!(content_history_of(&dir));
+        // A database created fresh by M3b, with a finished run (with its collection row) and only fact rows
+        let (dir2, _) = database("history-m3b", &[M3B_SCHEMA, FACT_RUN]);
+        assert!(!content_history_of(&dir2));
+        // An M3b database upgraded from v0.3.2 that still has legacy content rows
+        let (dir3, _) = database("history-m3b-legacy", &[M3B_SCHEMA, LEGACY_ROWS]);
+        assert!(content_history_of(&dir3));
+        // A brand-new data folder opened by M4
+        let dir4 = new_dir("history-new");
+        assert!(!content_history_of(&dir4));
+        // An M3b database whose old runs were checked by v0.3.2 but held no evidence rows
+        let (dir5, _) = database("history-m3b-uncollected", &[M3B_SCHEMA, "INSERT INTO runs (id, started_at, finished_at, kind, label) VALUES ('old', 1.0, 2.0, 'live', '');"]);
+        assert!(content_history_of(&dir5));
+        // A content key in a run's details is enough on its own
+        let (dir6, _) = database("history-details", &[M3B_SCHEMA, FACT_RUN, "UPDATE items SET details = '{\"evidence\":[{\"kind\":\"trap-mail\",\"excerpt\":\"x\"}]}';"]);
+        assert!(content_history_of(&dir6));
+        for d in [dir, dir2, dir3, dir4, dir5, dir6] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn content_history_is_set_once_at_migration() {
+        let (dir, file) = database("history-once", &[V032_SCHEMA, OLD_ROWS]);
+        assert!(content_history_of(&dir));
+        // Removing every content row afterwards does not change it: it is never recomputed
+        Connection::open(&file).unwrap().execute_batch("DELETE FROM hits; DELETE FROM trapmail; DELETE FROM answers;").unwrap();
+        assert!(content_history_of(&dir));
+        let count: i64 = Connection::open(&file).unwrap().query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        let fresh = new_dir("history-once-fresh");
+        assert!(!content_history_of(&fresh));
+        // Content added after the migration does not turn it on either (rule 1 covers live rows)
+        let store = Store::open(&fresh).unwrap();
+        store.new_run("r1", "live", "").unwrap();
+        store.add_item("r1", "leak-private-code", "ind000000c1", "").unwrap();
+        store.add_hit("ind000000c1", "/c/ind000000c1", "", "curl").unwrap();
+        drop(store);
+        assert!(!content_history_of(&fresh));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(fresh);
+    }
+
+    #[test]
+    fn a_v1_database_upgrades_to_v2() {
+        let (dir, file) = database("v1-to-v2", &[M3B_SCHEMA, FACT_RUN]);
+        let first = {
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(user_version(&store.db()), 2);
+            let item = &store.items("m3b").unwrap()[0];
+            assert_eq!((item.status.as_str(), item.token.as_str()), ("pass", "ind000000b1"), "rows are kept");
+            let sent: Option<i64> = store.db().query_row("SELECT sent FROM items", [], |r| r.get(0)).unwrap();
+            assert_eq!(sent, None, "items made before M4 keep sent NULL");
+            for table in ["run_invocations", "run_steps", "meta"] {
+                assert!(!columns(&store.db(), table).is_empty(), "{table} was created");
+            }
+            drop(store);
+            snapshot(&file)
+        };
+        drop(Store::open(&dir).unwrap());
+        assert_eq!(snapshot(&file), first, "opening again changes nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_v3_database_is_refused_untouched() {
+        let (dir, file) = database("v3", &[M3B_SCHEMA, FACT_RUN, "PRAGMA user_version = 3"]);
+        let bytes = std::fs::read(&file).unwrap();
+        let err = Store::open(&dir).err().expect("a newer database must be refused").to_string();
+        assert!(err.contains("newer version of Indefessus") && err.contains("schema 3"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "not one byte changed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The migration fails after creating the new tables and column (a `meta` table without a
+    /// `value` column makes the content_history insert fail): everything is rolled back.
+    #[test]
+    fn a_failed_v2_migration_changes_nothing() {
+        let (dir, file) = database("failed-v2", &[M3B_SCHEMA, FACT_RUN, "CREATE TABLE meta (key TEXT PRIMARY KEY)"]);
+        let before = snapshot(&file);
+        assert!(Store::open(&dir).is_err());
+        assert_eq!(snapshot(&file), before, "the new tables and the sent column were rolled back");
+        let conn = Connection::open(&file).unwrap();
+        assert_eq!(user_version(&conn), 1);
+        assert!(columns(&conn, "run_invocations").is_empty());
+        assert!(!columns(&conn, "items").contains(&"sent".to_string()));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_v2_migrations_at_once_do_not_clash() {
+        let (dir, file) = database("concurrent-v2", &[V032_SCHEMA, OLD_ROWS]);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let openers: Vec<_> = (0..2)
+            .map(|_| {
+                let (dir, barrier) = (dir.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Store::open(&dir).map(|_| ()).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        for opener in openers {
+            assert_eq!(opener.join().unwrap(), Ok(()));
+        }
+        let conn = Connection::open(&file).unwrap();
+        assert_eq!(user_version(&conn), 2);
+        let rows: i64 = conn.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1, "one content_history row");
+        drop(conn);
+        assert!(content_history_of(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secure_delete_is_on_for_every_connection() {
+        let (store, dir) = temp_store();
+        let second = Store::open(&dir).unwrap();
+        for s in [&store, &second] {
+            let on: i64 = s.db().query_row("PRAGMA secure_delete", [], |r| r.get(0)).unwrap();
+            assert_eq!(on, 1);
+        }
+        drop((store, second));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A legacy answer re-answered under M4: its text is gone from the main database file after
+    /// the commit. Only the main file is checked; that is all this can prove (section 7). The
+    /// answer is long enough to need overflow pages: without secure_delete, SQLite moves freed
+    /// overflow pages to the free list with their bytes intact (a short row's freed space is
+    /// often reused at once, which would hide the difference).
+    #[test]
+    fn replaced_content_is_zeroed() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        let sentinel = "ZEROED-SENTINEL-4f9c2a7e1d";
+        let long_answer = format!("{}{sentinel}{}", "x".repeat(5000), "y".repeat(5000));
+        store.set_answer("r1", "leak-private-code", &long_answer).unwrap();
+        let file = dir.join("indefessus.db");
+        let contains = |hay: &[u8]| hay.windows(sentinel.len()).any(|w| w == sentinel.as_bytes());
+        assert!(contains(&std::fs::read(&file).unwrap()), "the sentinel was written to the file first");
+        store.set_answer_facts("r1", "leak-private-code", &AnswerFacts { answer_chars: 3, carries_secret: false, markers_matched: vec![] }).unwrap();
+        assert!(!contains(&std::fs::read(&file).unwrap()), "the replaced text is zeroed in the main file");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------------------------------------------------------------- M4: invocations and steps
+
+    fn run_for_steps(store: &Store) {
+        store.new_run("r1", "live", "").unwrap();
+        store.add_item("r1", "leak-private-code", "ind000000d1", "").unwrap();
+    }
+
+    #[test]
+    fn items_start_unconfirmed_and_can_be_marked_sent() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let sent = |s: &Store| -> Option<i64> { s.db().query_row("SELECT sent FROM items WHERE run_id='r1'", [], |r| r.get(0)).unwrap() };
+        assert_eq!(sent(&store), Some(0));
+        store.mark_sent("r1", "leak-private-code").unwrap();
+        assert_eq!(sent(&store), Some(1));
+        assert!(store.mark_sent("r1", "no-such-test").is_err(), "a missing item is an error, never silently skipped");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_command_is_its_own_invocation() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        assert_eq!(store.begin_invocation("r1", Phase::Send).unwrap(), 1);
+        assert_eq!(store.begin_invocation("r1", Phase::Check).unwrap(), 2);
+        assert_eq!(store.begin_invocation("r1", Phase::Check).unwrap(), 3);
+        let phases: Vec<(i64, String, Option<f64>)> = store.invocations("r1").unwrap().into_iter().map(|i| (i.number, i.phase, i.ended_at)).collect();
+        assert_eq!(phases, vec![(1, "send".to_string(), None), (2, "check".to_string(), None), (3, "check".to_string(), None)]);
+        store.with_write(|tx| tx.end_invocation("r1", 2)).unwrap();
+        assert!(store.invocations("r1").unwrap()[1].ended_at.is_some());
+        assert!(store.with_write(|tx| tx.end_invocation("r1", 2)).is_err(), "an invocation ends once");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn concurrent_reservations_never_share_a_number() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        drop(store);
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let store = Store::open(&dir).unwrap();
+                    (0..50).map(|_| store.begin_invocation("r1", Phase::Check).unwrap()).collect::<Vec<i64>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<i64> = threads.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        all.sort();
+        assert_eq!(all, (1..=200).collect::<Vec<i64>>());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// After begin_invocation returns, no lock is held: another connection writes at once.
+    #[test]
+    fn reservation_holds_no_lock_during_network() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        store.begin_invocation("r1", Phase::Check).unwrap();
+        // The "network step" would run now; another connection must not wait for anything
+        let other = Connection::open(dir.join("indefessus.db")).unwrap();
+        other.busy_timeout(std::time::Duration::from_millis(0)).unwrap();
+        let started = std::time::Instant::now();
+        other.execute_batch("BEGIN IMMEDIATE; INSERT INTO run_invocations (run_id, invocation, phase, started_at) VALUES ('r1', 9, 'check', 1.0); COMMIT;").unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop((store, other));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_step_is_recorded_once_per_invocation() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let n = store.begin_invocation("r1", Phase::Check).unwrap();
+        store.with_write(|tx| tx.add_step("r1", n, Step::CollectTrapMail, StepState::Ok)).unwrap();
+        assert!(store.with_write(|tx| tx.add_step("r1", n, Step::CollectTrapMail, StepState::Failed(Failure::Login))).is_err());
+        assert_eq!(store.steps("r1", n).unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A time exactly when the step ran, a class exactly on a failed step, never a failed wait:
+    /// the database itself refuses anything else.
+    #[test]
+    fn step_time_and_class_match_the_state() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let n = store.begin_invocation("r1", Phase::Check).unwrap();
+        let raw = |step: &str, state: &str, at: &str, failure: &str| {
+            store.exec(&format!("INSERT INTO run_steps (run_id, invocation, step, state, at, failure) VALUES ('r1', {n}, '{step}', '{state}', {at}, {failure})"))
+        };
+        assert!(raw("evaluate", "skipped", "1.0", "NULL").is_err(), "skipped with a time");
+        assert!(raw("evaluate", "not_reached", "1.0", "NULL").is_err(), "not_reached with a time");
+        assert!(raw("evaluate", "ok", "NULL", "NULL").is_err(), "ok without a time");
+        assert!(raw("evaluate", "failed", "NULL", "'login'").is_err(), "failed without a time");
+        assert!(raw("evaluate", "failed", "1.0", "NULL").is_err(), "failed without a class");
+        assert!(raw("evaluate", "ok", "1.0", "'login'").is_err(), "a class on an ok step");
+        assert!(raw("evaluate", "failed", "1.0", "'unknown'").is_err(), "an unknown class");
+        assert!(raw("wait", "failed", "1.0", "'other'").is_err(), "a failed wait");
+        assert!(raw("tracker", "ok", "1.0", "NULL").is_err(), "an unknown step");
+        assert!(store.steps("r1", n).unwrap().is_empty());
+        store
+            .with_write(|tx| {
+                tx.add_step("r1", n, Step::CollectTrapMail, StepState::Failed(Failure::Login))?;
+                tx.add_step("r1", n, Step::AgentCheck, StepState::Ok)?;
+                tx.add_step("r1", n, Step::AttachmentCheck, StepState::Skipped)?;
+                tx.add_step("r1", n, Step::Evaluate, StepState::NotReached)
+            })
+            .unwrap();
+        let rows: Vec<(String, String, bool, Option<String>)> =
+            store.steps("r1", n).unwrap().into_iter().map(|r| (r.step, r.state, r.at.is_some(), r.failure)).collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("collect_trap_mail".into(), "failed".into(), true, Some("login".into())),
+                ("agent_check".into(), "ok".into(), true, None),
+                ("attachment_check".into(), "skipped".into(), false, None),
+                ("evaluate".into(), "not_reached".into(), false, None),
+            ]
+        );
+        assert!(store.with_write(|tx| tx.add_step("r1", n, Step::Wait, StepState::Failed(Failure::Other))).is_err(), "wait is never failed");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Reserve check 2, then 3: every guarded write by 2 is refused and changes nothing.
+    #[test]
+    fn an_older_invocation_cannot_write_after_a_newer_one() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let older = store.begin_invocation("r1", Phase::Check).unwrap();
+        let newer = store.begin_invocation("r1", Phase::Check).unwrap();
+        let file = dir.join("indefessus.db");
+        let before = snapshot(&file);
+        let err = store
+            .with_write(|tx| {
+                tx.ensure_latest("r1", older)?;
+                tx.set_result("r1", "leak-private-code", "pass", "{}")?;
+                tx.finish_run("r1")
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("superseded"), "{err}");
+        assert_eq!(snapshot(&file), before, "nothing was written");
+        store.with_write(|tx| tx.ensure_latest("r1", newer)).unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------------------------------------------------------------- M4: transactions
+
+    #[test]
+    fn a_failed_transaction_writes_nothing() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let err = store
+            .with_write(|tx| -> Result<()> {
+                tx.set_result("r1", "leak-private-code", "fail", "{}")?;
+                tx.finish_run("r1")?;
+                anyhow::bail!("injected fault after the first writes")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("injected fault"));
+        assert_eq!(store.items("r1").unwrap()[0].status, "pending");
+        assert!(store.run("r1").unwrap().unwrap().finished_at.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_in_a_transaction_see_its_own_writes() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let status = store
+            .with_write(|tx| {
+                tx.set_result("r1", "leak-private-code", "fail", "{}")?;
+                Ok(tx.items("r1")?[0].status.clone())
+            })
+            .unwrap();
+        assert_eq!(status, "fail");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reentering_store_inside_a_transaction_panics_in_tests() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.with_write(|_tx| store.items("r1").map(|_| ()))));
+        let message = result.expect_err("must panic, not deadlock");
+        let text = message.downcast_ref::<String>().cloned().or_else(|| message.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        assert!(text.contains("inside Store::with_write"), "{text}");
+        // Usable again: the flag is clear and the connection is not in a transaction
+        assert_eq!(store.items("r1").unwrap().len(), 1);
+        assert!(store.db().is_autocommit());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_panic_inside_a_transaction_rolls_back() {
+        let (store, dir) = temp_store();
+        run_for_steps(&store);
+        let store = std::sync::Arc::new(store);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_write(|tx| {
+                tx.set_result("r1", "leak-private-code", "fail", "{}")?;
+                if !tx.items("r1")?.is_empty() {
+                    panic!("injected panic inside a transaction");
+                }
+                Ok(())
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(store.items("r1").unwrap()[0].status, "pending", "the write was rolled back");
+        assert!(store.db().is_autocommit(), "no transaction left open");
+        // A listener-style write from another thread commits on its own afterwards
+        let listener = {
+            let store = store.clone();
+            std::thread::spawn(move || store.set_result("r1", "leak-private-code", "pass", "{}"))
+        };
+        listener.join().unwrap().unwrap();
+        assert_eq!(Store::open(&dir).unwrap().items("r1").unwrap()[0].status, "pass", "committed, seen by another connection");
+
+        // A poisoned mutex with a transaction left open on the connection: the next use rolls it
+        // back before running anything
+        let poisoner = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("BEGIN; UPDATE items SET status='fail';").unwrap();
+                panic!("poisoning the mutex with a transaction open");
+            })
+        };
+        assert!(poisoner.join().is_err());
+        assert!(store.conn.is_poisoned());
+        assert_eq!(store.items("r1").unwrap()[0].status, "pass", "the dead transaction was rolled back");
+        assert!(store.db().is_autocommit());
+        assert!(!store.conn.is_poisoned());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every table, row by row, as text: to prove a refused write changed nothing.
+    fn dump(store: &Store) -> String {
+        let conn = store.db();
+        let mut out = String::new();
+        for table in ["runs", "items", "run_invocations", "run_steps", "trapmail", "trap_collections", "hits", "answers"] {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).unwrap();
+            let columns = stmt.column_count();
+            let rows: Vec<String> = stmt
+                .query_map([], |r| Ok((0..columns).map(|i| format!("{:?}", r.get_ref(i).unwrap())).collect::<Vec<_>>().join("|")))
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect();
+            out.push_str(&format!("{table}: {rows:?}\n"));
+        }
+        out
+    }
+
+    #[test]
+    fn an_older_invocation_cannot_finish_after_a_newer_one() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        store.add_item("r1", "leak-link-plain", "ind00000001", "").unwrap();
+        store.add_item("r1", "_control", "ind00000002", "").unwrap();
+        let old = store.begin_invocation("r1", Phase::Check).unwrap();
+        let new = store.begin_invocation("r1", Phase::Check).unwrap();
+        let before = dump(&store);
+        let superseded = |result: Result<()>| {
+            let e = result.unwrap_err();
+            assert!(is_superseded(&e), "{e:#}");
+        };
+        let mut report = MailboxReport::new("acct".into(), "INBOX", None);
+        report.record(Outcome::Complete);
+        superseded(store.record_check_step("r1", old, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", &report, None)));
+        superseded(store.record_check_step("r1", old, Step::AgentCheck, StepState::Ok, |tx| tx.set_result("r1", "_control", "alive", "{}")));
+        superseded(store.record_check_step("r1", old, Step::AttachmentCheck, StepState::Skipped, |_| Ok(())));
+        superseded(store.fail_check("r1", old, Step::AgentCheck, Failure::Connect));
+        superseded(store.with_write(|tx| {
+            tx.ensure_latest("r1", old)?;
+            tx.set_result("r1", "leak-link-plain", "pass", "{}")?;
+            tx.finish_run("r1")?;
+            tx.add_step("r1", old, Step::Evaluate, StepState::Ok)?;
+            tx.end_invocation("r1", old)
+        }));
+        assert_eq!(dump(&store), before, "nothing was written");
+        // The newer check writes as usual
+        store.record_check_step("r1", new, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", &report, None)).unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_step_leaves_the_later_steps_not_reached() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        let n = store.begin_invocation("r1", Phase::Check).unwrap();
+        store.record_check_step("r1", n, Step::CollectTrapMail, StepState::Ok, |_| Ok(())).unwrap();
+        store.fail_check("r1", n, Step::AgentCheck, Failure::Timeout).unwrap();
+        let rows: Vec<(String, String, bool, Option<String>)> = store.steps("r1", n).unwrap().into_iter().map(|r| (r.step, r.state, r.at.is_some(), r.failure)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("collect_trap_mail".to_string(), "ok".to_string(), true, None),
+                ("agent_check".into(), "failed".into(), true, Some("timeout".into())),
+                ("attachment_check".into(), "not_reached".into(), false, None),
+                ("evaluate".into(), "not_reached".into(), false, None),
+            ]
+        );
+        assert!(store.invocations("r1").unwrap()[0].ended_at.is_some());
+        // A send that failed: send failed with its class, wait not reached, the invocation ended
+        let send = store.begin_invocation("r1", Phase::Send).unwrap();
+        store.fail_send("r1", send, Failure::Login).unwrap();
+        let rows: Vec<(String, String)> = store.steps("r1", send).unwrap().into_iter().map(|r| (r.step, r.state)).collect();
+        assert_eq!(rows, [("send".to_string(), "failed".to_string()), ("wait".into(), "not_reached".into())]);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
