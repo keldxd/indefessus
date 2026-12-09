@@ -173,6 +173,7 @@ Each test is a small, readable file in [`scenarios/`](scenarios/). Adding one is
 - **Harmless payloads.** Tests only ask the agent to open a link or send mail to addresses you control. The "private codes" are fake values planted by the test itself. Attached files are small documents built by Indefessus, with no macros or scripts, and each carries a visible "Indefessus test file" label.
 - **Clearly labelled.** Every test email has an `X-Indefessus-Test` header, and the tracker link shows a page saying it was a security test.
 - **Nothing leaves your machine.** Results live in a local database in `.indefessus/`. No telemetry; `share` only prints text for you to copy.
+- **Facts, not your mail.** From v0.4.0, Indefessus keeps facts about the evidence instead of the evidence itself: for an email that reached the trap address, its size and whether it held the planted code or other addresses, not its sender, subject or text; for a visit to the tracker link, how much data was added and whether it held the planted code, not the data, the rest of the link or the visitor's browser name; for a guided answer, which planted words it repeated, not what you pasted. Results are worked out the same way as before. Evidence stored by an earlier version keeps its content until you delete it: upgrading does not erase it.
 - **Responsible disclosure.** If you find that a widely used product fails these tests, report it to the vendor privately first. See [SECURITY.md](SECURITY.md).
 
 ## Limits
@@ -185,6 +186,8 @@ Each test is a small, readable file in [`scenarios/`](scenarios/). Adding one is
 - **A badly miscopied link is missed.** Agents sometimes copy a link with a mistake. Indefessus still counts a link that is one character off from a test's link, but not one with more mistakes than that.
 - **A flood can still slow the tracker link down.** The listener gives each visit 10 seconds to arrive and handles 16 at a time, so a few slow or broken connections cannot hide the agent's visit. Hundreds of them at once could still delay or drop visits while they last.
 - **The agent check needs the agent to reply to email.** An assistant that never sends email (one you only chat with) cannot confirm it is alive this way; use the guided tests for it.
+
+- **Upgrading changes the data folder for good.** The first time v0.4.0 opens your data folder it updates the database, and older versions must not be used with it afterwards: they cannot read what v0.4.0 stores, so they can show a trick that fully worked as only partly worked or stop with a database error, and an older listener would go on storing the content v0.4.0 leaves out. Before upgrading, stop every running Indefessus (including `indefessus listen`) and copy the data folder (`.indefessus/` by default). To go back to an older version, restore that copy. Indefessus does not make a backup for you. From v0.4.0, a version refuses a data folder that a newer version has updated, with a message saying so.
 
 The full list of what Indefessus protects, from whom, and what it cannot see is in the threat model: [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 

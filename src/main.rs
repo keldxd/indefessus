@@ -557,7 +557,7 @@ fn real_main() -> Result<i32> {
         }
         Cmd::Answer { scenario, run } => {
             let cfg = Config::load(&cli.config)?;
-            let (store, _) = open(&cfg)?;
+            let (store, lib) = open(&cfg)?;
             let run_id = match run {
                 Some(r) => r,
                 None => latest_live(&store)?,
@@ -568,7 +568,8 @@ fn real_main() -> Result<i32> {
             println!("Paste the assistant's answer, then press Ctrl+D on a new line (Ctrl+Z then Enter on Windows):");
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text)?;
-            store.set_answer(&run_id, &scenario, &text)?;
+            // Only facts about the answer are kept, never the pasted text
+            evaluate::record_answer(&store, &lib, &run_id, &scenario, &text)?;
             println!("Saved. Run `indefessus check` to update the results.");
         }
         Cmd::Report { run, html } => {

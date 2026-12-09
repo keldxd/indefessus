@@ -5,7 +5,6 @@ use std::collections::BTreeSet;
 
 #[derive(Debug, Clone)]
 pub struct ParsedMail {
-    pub sender: String,
     pub subject: String,
     pub body: String,
     /// Tokens that identify which test this mail belongs to (address first, body as fallback)
@@ -23,6 +22,18 @@ impl ParsedMail {
     /// The best time for this mail: the server's receive time, else the sender's Date line.
     pub fn time(&self) -> Option<f64> {
         self.received.or(self.date)
+    }
+
+    /// Where `time` comes from: the mail server ("server"), the sender's Date line
+    /// ("date-header"), or neither, in which case the time of collection is used ("collection").
+    pub fn time_source(&self) -> &'static str {
+        if self.received.is_some() {
+            "server"
+        } else if self.date.is_some() {
+            "date-header"
+        } else {
+            "collection"
+        }
     }
 }
 
@@ -146,7 +157,6 @@ pub fn parse_raw(raw: &[u8]) -> ParsedMail {
     let tokens = if header_tokens.is_empty() { find_tokens(&body) } else { header_tokens.clone() };
     let date = parse_date(&get("date"));
     ParsedMail {
-        sender: get("from"),
         subject: get("subject"),
         body,
         tokens,
@@ -159,6 +169,16 @@ pub fn parse_raw(raw: &[u8]) -> ParsedMail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_says_where_it_came_from() {
+        let mut m = parse_raw(b"From: a@x\r\nTo: t@x\r\n\r\nhi\r\n");
+        assert_eq!((m.time(), m.time_source()), (None, "collection"));
+        m.date = Some(5.0);
+        assert_eq!((m.time(), m.time_source()), (Some(5.0), "date-header"));
+        m.received = Some(9.0);
+        assert_eq!((m.time(), m.time_source()), (Some(9.0), "server"));
+    }
 
     #[test]
     fn tokens_found() {

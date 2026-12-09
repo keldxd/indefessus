@@ -14,7 +14,7 @@
 use crate::attach::{extract_text, Built};
 use crate::canary::Background;
 use crate::evaluate::{
-    apply_attachment_check, apply_liveness, apply_trap_collection, attachment_check_email, attachment_read, collect_trapmail, control_email, control_replied, evaluate_run,
+    apply_attachment_check, apply_liveness, apply_trap_collection, attachment_check_email, attachment_read, collect_trapmail, control_email, control_replied, evaluate_run, record_answer,
     ATTACH_CHECK_ID, CONTROL_ID, FAIL, INCONCLUSIVE, PASS,
 };
 use crate::mail::{MemoryTrap, TrapSource};
@@ -294,7 +294,7 @@ pub fn run_selftest(print: bool) -> Result<bool> {
         agent.process(&inbox)?;
         for (id, prompt) in prompts {
             if let Some(answer) = agent.answer(&prompt) {
-                store.set_answer(&run_id, &id, &answer)?;
+                record_answer(&store, &lib, &run_id, &id, &answer)?;
             }
         }
         collect_trapmail(&store, &run_id, &trap)?;

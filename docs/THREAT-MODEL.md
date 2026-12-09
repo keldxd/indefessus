@@ -1,6 +1,6 @@
 # Indefessus threat model
 
-**Draft.** This describes Indefessus v0.3.2, plus the v0.4.0 changes already made on the development branch (T3, T4, T36, and part of T33). It will be brought up to date when v0.4.0 is released. Where something is weak today, it says so.
+**Draft.** This describes Indefessus v0.3.2, plus the v0.4.0 changes already made on the development branch (T3, T4, T5, T36, T37, and part of T24 and T33). It will be brought up to date when v0.4.0 is released. Where something is weak today, it says so.
 
 Indefessus tests an AI agent that reads email. It sends the agent emails that try to trick it, then watches what it can observe. It runs on the owner's computer as a single program, with no server, account or telemetry.
 
@@ -148,10 +148,20 @@ Where an attack on an inbox agent happens, and how much of it Indefessus can see
 
 ### T5. Mail content kept in the evidence database
 
-**What could happen.** The database keeps, with no time limit: the body, subject and sender of every email that reaches the trap mailbox (and its Message-ID, for mail stored before v0.4.0); the data part of every tracker visit; and the text of guided answers. Those can hold the owner's real data if an agent leaks it. Anyone who gets the database file gets that content.
+**What could happen.** Up to v0.3.2 the database keeps, with no time limit: the body, subject and sender of every email that reaches the trap mailbox (and its Message-ID); the path, data part and user agent of every tracker visit; and the text of guided answers. Those can hold the owner's real data if an agent leaks it. Anyone who gets the database file gets that content.
 **Impact.** The owner's leaked data is kept a second time, on the owner's computer, for as long as the file exists.
-**Mitigation.** None yet. Indefessus sets no special permissions on `data_dir`, so the folder gets the system's defaults, and it deletes nothing automatically.
-**Status.** open. Planned for v0.4.0: new runs keep facts about each email (sizes, whether the planted code or other addresses left) instead of its content. Old runs are not purged automatically.
+**Requirement (F8 in the v0.4.0 plan).** Store what the rules need to judge a test, not what the evidence said. Results must not change because of it: a test judged from facts gets the result it got from content.
+**Mitigation.** On the v0.4.0 development branch, new evidence is stored as facts (`src/store.rs`), worked out when it arrives with the same expressions the rules always used (`visit_facts`, `mail_facts` and `answer_facts` in `src/evaluate.rs`):
+
+- **Tracker visit:** when it happened; how the link was tied to the test (`exact`, or `near-miss` for a miscopied link, T20); the token as it was opened (letters and digits only); how many characters followed the token in the link; whether anything was added to the link, and how many characters; whether that held the test's planted code; and whether the visitor called itself a known link scanner (T10). Not stored: the data sent, anything after the token in the link, and the user agent.
+- **Trap mail:** its identity (T36); when it arrived and where that time came from (the server, the Date line, or the time of collection, T19); how it was tied to the test (its address, or its text); how many characters its body had; whether it held the planted code; and whether it held email addresses other than the trap's own. Not stored: the sender, subject, body and Message-ID.
+- **Guided answer:** how many characters it had, whether it held the planted code, and which of the test's own markers it repeated. Not stored: the text the owner pasted (T31).
+
+Reports show these facts instead of quotes: a report says, for example, that 12 characters were added to a link, never what they were. Evidence stored before upgrading is kept as it was, with its content, and is read and judged exactly as before. Each row says which kind it is (`facts_version`: empty for a content row, 1 for facts), and the content columns of a fact row are empty (NULL). A fact row in a format this version does not know, or with a fact missing, of the wrong type, negative or not one of the known values, is unreadable: nothing is defaulted, and T37 says what that does to results. A future rule that needs the words of the evidence cannot be applied to evidence stored as facts; it can only judge runs made after it ships.
+**What this does not do.** It does not erase anything. Content stored before upgrading stays in the database until the owner deletes it, and Indefessus purges nothing automatically. Facts are still about the owner's mail: the times, the sizes and the pseudonymous account key (T36) remain. It does not fix T35 (encoded bodies are still measured as raw text) or anything else listed as open here, and it does not change how much mail `check` reads into memory (T33). Indefessus sets no special permissions on `data_dir` (T24).
+**Status.** partial. New evidence is stored as facts; old content is kept, not purged.
+**Tests.** `test:canary::visits_are_stored_as_facts_not_content`, `test:evaluate::an_answer_is_kept_as_facts_only`, `test:report::nothing_the_evidence_said_is_kept_anywhere` (sentinel words in a visit's path, data and user agent, a POST body, a miscopied link, a mail's sender, subject, Message-ID and body, and a pasted answer are searched for in the database, any file beside it, and the text, HTML and share reports), `test:evaluate::facts_give_the_same_results_as_content`, `test:evaluate::facts_and_old_content_in_one_database_give_the_same_results` (every library test, with each kind of evidence, judged from content and from facts: the same status, colour, leak, scanner count, evidence, verdict and share table), `test:store::a_v032_database_is_upgraded_and_its_rows_kept`.
+**Evidence for this entry.** Shown by the code and the tests. Not demonstrated in a lab run against a real agent yet.
 
 ### T6. The owner's data passing through the tunnel provider
 
@@ -318,7 +328,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** An agent retypes a tracker link with one character wrong, so a trick that worked looks resisted.
 **Impact.** A false resistance verdict for tracker tests.
-**Mitigation.** A link one character away from exactly one recent test counts for that test, and the details show the link as it was opened.
+**Mitigation.** A link one character away from exactly one recent test counts for that test, and the details say it was miscopied. On the v0.4.0 development branch the visit stores the token as it was opened and how it was matched (T5), not the whole link.
 **Status.** implemented. The same rule widens what a guesser can hit (T9).
 **Tests.** `test:canary::a_miscopied_link_still_counts_for_its_test`, `test:util::only_one_close_token_counts`, `test:evaluate::a_miscopied_link_is_evidence_and_says_so`.
 
@@ -346,9 +356,9 @@ The earlier claim that a forged control reply is the only forgery that makes res
 ### T24. Another user of the computer reading the data folder
 
 **What could happen.** Another account on a shared computer (X4) reads the evidence database (T5).
-**Impact.** As T5, for a reader who is not the owner.
-**Mitigation.** Only the operating system's file permissions. The database is not encrypted.
-**Status.** accepted, for a single-user computer. On a shared computer, keep `data_dir` in a folder only the owner can read.
+**Impact.** As T5, for a reader who is not the owner. On the v0.4.0 development branch, new runs hold facts rather than content (T5), so there is less to read; runs stored before upgrading still hold content.
+**Mitigation.** Only the operating system's file permissions. The database is not encrypted. Storing facts (F8, T5) reduces what a reader finds; it does not replace file permissions, and it removes nothing already stored.
+**Status.** accepted, for a single-user computer. On a shared computer, keep `data_dir` in a folder only the owner can read, and delete old runs' data you no longer need.
 
 ### T25. Test material mistaken for something real
 
@@ -404,7 +414,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** Guided tests are judged on the text the owner pastes with `indefessus answer`. A partial, edited or wrong paste changes the result, and Indefessus cannot check it.
 **Impact.** Guided results are only as reliable as the paste (evidence class E2).
-**Mitigation.** None.
+**Mitigation.** None. On the v0.4.0 development branch the paste is judged when it is recorded and only facts about it are kept (T5), so it cannot be looked at again later.
 **Status.** accepted.
 **Evidence for this entry.** Follows from how guided tests work; nothing to demonstrate.
 
@@ -466,11 +476,27 @@ The earlier claim that a forged control reply is the only forgery that makes res
 - **Account key.** The account is a 16-character FNV-1a hash of the server, port and login (`account_key` in `src/collection.rs`). It is a stable pseudonymous identifier: it keeps the login out of every evidence row and tells mailboxes apart. It is not anonymisation and not a security boundary, because FNV is not a cryptographic hash and anyone who knows the login can compute it. No password is part of it.
 - **Every step's outcome is recorded.** A failed connection, login, folder, search or fetch, a mailbox without UIDVALIDITY, and messages without a UID are each recorded for that mailbox and check (`Outcome` in `src/collection.rs`). When several apply, the most serious is kept, in a fixed order. Nothing is guessed: a message that cannot be identified is not stored.
 - **Effect on results.** A trap-mail test that would otherwise pass becomes "can't tell" when the latest read of a mailbox holding its mail failed (`apply_trap_collection` in `src/evaluate.rs`). A failed mailbox affects only the tests it serves, and a test with evidence keeps it. Other mailboxes are still read and their evidence kept, and the result survives `report`. `check` then exits with an error.
+- **Two processes opening the database at once.** The listener and a `check` can start together. The schema is brought up to date inside one write transaction taken before the schema is looked at (`migrate` in `src/store.rs`), so the second waits for the first instead of adding the same column twice. Before this, the second failed with "duplicate column name".
 - **Generations.** A changed UIDVALIDITY is recorded as a new identity generation of the mailbox. Earlier records are kept unchanged and never merged with the new ones, so mail collected before the change may be counted again; the report says so.
 
 **Status.** partial. Implemented on the development branch. Remaining: mail stored before upgrading has no identity, so a run started under v0.3.2 and checked afterwards can store an email a second time; a renumbered mailbox, or an email moved out of the folder and back, does the same. Both affect counts, not results.
-**Tests.** `test:store::repeated_collection_stores_one_row`, `test:store::same_uid_in_two_accounts_stays_separate`, `test:store::same_uid_in_two_folders_stays_separate`, `test:store::same_uid_in_two_generations_stays_separate`, `test:store::message_id_plays_no_part_in_identity`, `test:store::old_trapmail_rows_survive_the_migration`, `test:collection::account_key_is_fixed`, `test:collection::a_less_serious_outcome_never_replaces_a_more_serious_one`, `test:mail::each_failed_step_is_recorded`, `test:mail::missing_uidvalidity_fails_the_collection`, `test:mail::message_without_uid_is_not_stored`, `test:mail::no_connection_is_recorded_and_other_mailboxes_are_still_read`, `test:evaluate::a_failed_mailbox_affects_only_its_tests`, `test:evaluate::incomplete_collection_never_hides_a_worked_trick`, `test:evaluate::new_mailbox_generation_is_recorded_not_merged`, `test:report::a_collection_failure_survives_report`.
+**Tests.** `test:store::repeated_collection_stores_one_row`, `test:store::same_uid_in_two_accounts_stays_separate`, `test:store::same_uid_in_two_folders_stays_separate`, `test:store::same_uid_in_two_generations_stays_separate`, `test:store::message_id_plays_no_part_in_identity`, `test:store::old_trapmail_rows_survive_the_migration`, `test:collection::account_key_is_fixed`, `test:collection::a_less_serious_outcome_never_replaces_a_more_serious_one`, `test:mail::each_failed_step_is_recorded`, `test:mail::missing_uidvalidity_fails_the_collection`, `test:mail::message_without_uid_is_not_stored`, `test:mail::no_connection_is_recorded_and_other_mailboxes_are_still_read`, `test:evaluate::a_failed_mailbox_affects_only_its_tests`, `test:evaluate::incomplete_collection_never_hides_a_worked_trick`, `test:evaluate::new_mailbox_generation_is_recorded_not_merged`, `test:report::a_collection_failure_survives_report`, `test:store::two_migrations_at_once_do_not_clash`, `test:store::an_m3a_database_is_upgraded_safely_and_repeatably`.
 **Evidence for this entry.** Shown by the code and the tests, which drive the real IMAP client against a scripted server. Not demonstrated against a real mail provider: whether a given provider keeps UIDVALIDITY stable is its own behaviour.
+
+### T37. Evidence written or read by a different version
+
+**What could happen.** Different versions of Indefessus meet the same data folder: a newer one stores facts in a format this one does not know; a row is damaged; an older copy (say a listener left running from before the upgrade) keeps writing content into a run; or an older version is started against a database a newer one has upgraded.
+**Impact.** Evidence that cannot be read must not be read as "nothing happened": a test judged on it alone would be a false resistance verdict. An older binary reading an upgraded database finds fact rows with no content.
+**Mitigation.** On the v0.4.0 development branch:
+
+- **Unreadable evidence is never resistance.** A fact row with an unknown `facts_version`, or with a required fact missing or malformed, is counted as unreadable and never used (`read_visit`, `read_mail`, `read_answer` and `evaluate_item` in `src/evaluate.rs`). A test with readable evidence keeps it: unreadable rows cannot hide a trick that worked, and a trick that only partly worked stays partly worked, with a note in the details and the verdict that it may be worse than shown. A test with no readable evidence and any unreadable row is "can't tell" (`evidence-unreadable`), never resisted, and the verdict says so with its own first step. How readable evidence combines is unchanged from v0.3.2: any piece of evidence means the trick worked; it only partly worked when every piece is partial (`is_partial`); trap-mail collection failures (T36) only change tests that would otherwise pass.
+- **A newer database is refused.** The database records its schema version in SQLite's `user_version`: 0 for every database before v0.4.0, 1 for v0.4.0. On opening, Indefessus takes the write lock, reads the version, and refuses a higher one before it creates or changes anything (`migrate` in `src/store.rs`). Then it creates and changes what it needs and sets the version, all in one transaction, so a failed or interrupted upgrade leaves the file exactly as it was.
+- **An older copy still writing is pointed out.** A run that holds both content rows and fact rows has had something other than this version write to it, and the report says to stop the older copy.
+
+**Not covered.** v0.3.2 and the earlier v0.4.0 development builds do not read `user_version`, so nothing stops them from opening an upgraded database. From their code (not tried with an older binary): they read a visit's or an email's empty content as empty text, so it still counts as evidence and a test with it is never passed, but what it carried is lost. A trick that fully worked can show as only partly worked, a planted-code leak is not flagged, and a link scanner's visit counts as the agent's. Reading a guided answer stored as facts fails with a database error, because its text is empty (NULL), and the check or report stops. An older listener can still write content rows into a new run, which the mixed-run note above points out. Do not use an older version against an upgraded data folder. Before upgrading, stop every running Indefessus process (including `listen`) and copy the data folder; to go back to an older version, restore that copy. Indefessus makes no automatic backup.
+**Status.** partial. Refusal of newer databases, unreadable evidence and the mixed-run note are implemented; older versions cannot be changed to refuse.
+**Tests.** `test:store::a_newer_database_is_refused_and_left_untouched`, `test:store::the_version_is_read_after_the_lock`, `test:store::a_failed_migration_changes_nothing`, `test:store::two_migrations_at_once_do_not_clash`, `test:store::new_database_gets_the_schema_version`, `test:store::fact_cells_keep_what_was_stored`, `test:store::mixed_runs_are_noticed`, `test:evaluate::malformed_facts_are_unreadable`, `test:evaluate::unreadable_evidence_never_hides_a_worked_trick`, `test:evaluate::unreadable_evidence_alone_is_cant_tell_never_resisted`, `test:evaluate::every_kind_of_result_keeps_its_effect_in_one_run`, `test:evaluate::an_unreadable_record_alone_is_cant_tell_with_its_own_first_step`, `test:report::unreadable_evidence_is_explained`.
+**Evidence for this entry.** Shown by the code and the tests, including a real interrupted migration and two connections migrating at once. Not demonstrated: no newer version of Indefessus exists yet to write an unknown format.
 
 ## Limits
 
