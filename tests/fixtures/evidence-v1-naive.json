@@ -16,6 +16,7 @@
   "attachment_check": "read",
   "verdict": {
     "headline": "at_risk",
+    "exit_code": 3,
     "tests": 20,
     "worked": 20,
     "partly_worked": 0,

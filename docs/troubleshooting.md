@@ -76,6 +76,10 @@ The check stopped before it could read the sender's mailbox, or could not read i
 
 A newer check of the same run started, so this one stopped without writing anything more. The newer check's results stand. This only happens where the run lock cannot work (see above).
 
+## Exit code 4 with `--exit-codes`
+
+Something failed during the run: sending stopped, a mailbox could not be read, or a step of the check failed. The report says which step failed and how ("In the latest check, reading the trap mailbox failed (the login was refused)"), and standard error lists each failed step. Fix that (`indefessus doctor` checks the mailboxes), then run `indefessus check` again. A 3 means a trick worked even though something else failed; see [EXIT-CODES.md](EXIT-CODES.md).
+
 ## Results change from run to run
 
 That is normal for AI agents. Use `--repeat 3` and read the summary: a test that fails even once in three runs is a real risk.

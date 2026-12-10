@@ -124,6 +124,12 @@ indefessus daily --json "records/$(date +%F).json"       # a dated name: a recor
 
 A record file is never overwritten: if the file already exists, the command refuses before it sends or checks anything. `--json` cannot be combined with `--repeat` above 1, because one file holds one run. The folder must exist and be on a disk that supports hard links (not FAT32 or exFAT).
 
+**Exit codes for scripts.** With `--exit-codes`, `run`, `check`, `report` and `daily` exit with the run's outcome: 3 at risk, 4 something failed (sending, a mailbox read, a step of the check), 5 can't tell, 0 no problems found. A check then carries on past a failed mailbox read and still prints its report, and the tests that needed the read say "can't tell". 0 does not mean every test was judged: an agent that never opens attachments gives 0 with its file tests "can't tell". Without the option, every command exits as before. Details: [docs/EXIT-CODES.md](docs/EXIT-CODES.md).
+
+```bash
+indefessus daily --exit-codes; echo $?                  # 3 at risk, 4 something failed, 5 can't tell, 0 none found
+```
+
 **One command per run.** `run`, `check`, `daily`, `report`, `answer` and `runs exclude`/`include` lock the run they work on, so two of them can never change one run at the same time. A second one is refused with "another Indefessus command is working on run ...": wait for the first to finish. Keep the data folder on a local disk: on a network or synced folder where locking does not work, these commands refuse to run.
 
 ## Step 3: share what you found

@@ -107,10 +107,10 @@ impl RunStorage {
 
 /// The database schema this version writes and understands, kept in SQLite's `user_version`.
 /// 0: every database made before v0.4.0, which never set it. 1: v0.4.0 M3b (mailbox identity,
-/// and evidence stored as facts). 2: v0.4.0 M4 (invocations, steps, `items.sent`, `meta`). A
-/// database with a higher number was upgraded by a newer Indefessus, and this version refuses
-/// to touch it.
-pub const SCHEMA_VERSION: i64 = 2;
+/// and evidence stored as facts). 2: v0.4.0 M4 (invocations, steps, `items.sent`, `meta`).
+/// 3: v0.4.0 M5 (`trap_collections.invocation`). A database with a higher number was upgraded
+/// by a newer Indefessus, and this version refuses to touch it.
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Marks a row that holds facts about a piece of evidence instead of its content. A row without
 /// it (NULL) is a content row, written before v0.4.0 (or by an older listener), and is read as
@@ -204,6 +204,8 @@ pub struct Hit {
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollectionRow {
+    /// The check that read it. None: written before schema 3, which did not record it
+    pub invocation: Option<i64>,
     pub at: f64,
     pub account_key: String,
     pub folder: String,
@@ -462,6 +464,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     // M4: whether the SMTP server accepted a test's email(s). NULL: the item was made before M4;
     // 0: not confirmed; 1: accepted. Existing items keep NULL.
     add_column(&tx, "items", "sent", "INTEGER")?;
+    // M5: which check read the mailbox, so the reads that decide are chosen by check, never by
+    // the wall clock. Rows stored before keep NULL: which check wrote them cannot be known.
+    add_column(&tx, "trap_collections", "invocation", "INTEGER")?;
     // The token is part of the key on purpose: evidence belongs to a test, so one email carrying
     // the tokens of two tests is one row for each.
     tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS trapmail_identity ON trapmail (account_key, folder, uid_validity, uid, token)")?;
@@ -682,8 +687,8 @@ impl Tx<'_> {
         q::add_trapmail(&self.tx, run_id, token, mail, facts)
     }
 
-    pub fn add_collection(&self, run_id: &str, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
-        q::add_collection(&self.tx, run_id, report, previous_uid_validity)
+    pub fn add_collection(&self, run_id: &str, invocation: Option<i64>, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
+        q::add_collection(&self.tx, run_id, invocation, report, previous_uid_validity)
     }
 }
 
@@ -954,13 +959,13 @@ impl Store {
 
     /// Records how reading one mailbox went in one check. Facts only.
     #[cfg(test)] // outside the tests, a check writes through `Tx` in one guarded batch
-    pub fn add_collection(&self, run_id: &str, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
-        q::add_collection(&self.db(), run_id, report, previous_uid_validity)
+    pub fn add_collection(&self, run_id: &str, invocation: Option<i64>, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
+        q::add_collection(&self.db(), run_id, invocation, report, previous_uid_validity)
     }
 
     /// Outside the tests, these are read through `Reads` / `Writes`.
     #[cfg(test)]
-    /// Every record of reading a trap mailbox for this run, oldest first.
+    /// Every record of reading a trap mailbox for this run, in the order written.
     pub fn trap_collections(&self, run_id: &str) -> Result<Vec<CollectionRow>> {
         q::trap_collections(&self.db(), run_id)
     }
@@ -1146,12 +1151,12 @@ mod q {
             .optional()?)
     }
 
-    pub fn add_collection(conn: &Connection, run_id: &str, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
+    pub fn add_collection(conn: &Connection, run_id: &str, invocation: Option<i64>, report: &MailboxReport, previous_uid_validity: Option<u32>) -> Result<()> {
         let tokens: Vec<&str> = report.unidentified_tokens.iter().map(String::as_str).collect();
         conn.execute(
             "INSERT INTO trap_collections (run_id, at, account_key, folder, serves_token, outcome, uid_validity, previous_uid_validity, \
-             messages_read, skipped_old, skipped_large, missing_uids, unidentified_tokens, unidentified_tokens_unknown) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+             messages_read, skipped_old, skipped_large, missing_uids, unidentified_tokens, unidentified_tokens_unknown, invocation) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 run_id,
                 now(),
@@ -1166,20 +1171,24 @@ mod q {
                 report.skipped_large,
                 report.missing_uids,
                 tokens.join(" "),
-                report.unidentified_tokens_unknown
+                report.unidentified_tokens_unknown,
+                invocation
             ],
         )?;
         Ok(())
     }
 
+    /// In the order written (rowid). Which rows decide, and in what order the ones written
+    /// before schema 3 are taken, is decided in `evaluate::deciding_collections`.
     pub fn trap_collections(conn: &Connection, run_id: &str) -> Result<Vec<CollectionRow>> {
         let mut stmt = conn.prepare(
             "SELECT at, account_key, folder, serves_token, outcome, uid_validity, previous_uid_validity, skipped_old, skipped_large, \
-             missing_uids, unidentified_tokens, unidentified_tokens_unknown FROM trap_collections WHERE run_id=?1 ORDER BY at, rowid",
+             missing_uids, unidentified_tokens, unidentified_tokens_unknown, invocation FROM trap_collections WHERE run_id=?1 ORDER BY rowid",
         )?;
         let rows = stmt
             .query_map(params![run_id], |r| {
                 Ok(CollectionRow {
+                    invocation: r.get(12)?,
                     at: r.get(0)?,
                     account_key: r.get(1)?,
                     folder: r.get(2)?,
@@ -1479,7 +1488,7 @@ mod tests {
         report.record(Outcome::MissingUids);
         report.missing_uids = 1;
         report.unidentified_tokens.insert("ind00000001".into());
-        store.add_collection("r1", &report, None).unwrap();
+        store.add_collection("r1", None, &report, None).unwrap();
         let rows = store.trap_collections("r1").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].outcome, Some(Outcome::MissingUids));
@@ -1580,7 +1589,7 @@ INSERT INTO answers VALUES ('old', 'leak-private-code', 5.0, 'old answer');";
     fn new_database_gets_the_schema_version() {
         let (store, dir) = temp_store();
         assert_eq!(user_version(&store.db()), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2, "0: before v0.4.0; 1: M3b; 2: M4");
+        assert_eq!(SCHEMA_VERSION, 3, "0: before v0.4.0; 1: M3b; 2: M4; 3: M5");
         assert!(!store.content_history().unwrap(), "a brand-new data folder never held content");
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -1900,7 +1909,7 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
         let (dir, file) = database("v1-to-v2", &[M3B_SCHEMA, FACT_RUN]);
         let first = {
             let store = Store::open(&dir).unwrap();
-            assert_eq!(user_version(&store.db()), 2);
+            assert_eq!(user_version(&store.db()), 3, "a v1 database goes straight to the current schema");
             let item = &store.items("m3b").unwrap()[0];
             assert_eq!((item.status.as_str(), item.token.as_str()), ("pass", "ind000000b1"), "rows are kept");
             let sent: Option<i64> = store.db().query_row("SELECT sent FROM items", [], |r| r.get(0)).unwrap();
@@ -1917,11 +1926,11 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
     }
 
     #[test]
-    fn a_v3_database_is_refused_untouched() {
-        let (dir, file) = database("v3", &[M3B_SCHEMA, FACT_RUN, "PRAGMA user_version = 3"]);
+    fn a_v4_database_is_refused_untouched() {
+        let (dir, file) = database("v4", &[M3B_SCHEMA, FACT_RUN, "PRAGMA user_version = 4"]);
         let bytes = std::fs::read(&file).unwrap();
         let err = Store::open(&dir).err().expect("a newer database must be refused").to_string();
-        assert!(err.contains("newer version of Indefessus") && err.contains("schema 3"), "{err}");
+        assert!(err.contains("newer version of Indefessus") && err.contains("schema 4"), "{err}");
         assert_eq!(std::fs::read(&file).unwrap(), bytes, "not one byte changed");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1959,11 +1968,79 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
             assert_eq!(opener.join().unwrap(), Ok(()));
         }
         let conn = Connection::open(&file).unwrap();
-        assert_eq!(user_version(&conn), 2);
+        assert_eq!(user_version(&conn), 3);
         let rows: i64 = conn.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1, "one content_history row");
         drop(conn);
         assert!(content_history_of(&dir));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------------------------------------------------------------- M5: schema version 3
+
+    /// What M4 (schema version 2) made of an M3b database: the M3b rows, M4's tables, the
+    /// `sent` column, the content_history row, and a run checked once by M4 (its collection row
+    /// carries no invocation, as M4 never wrote one).
+    const M4_UPGRADE: &str = "
+ALTER TABLE items ADD COLUMN sent INTEGER;
+INSERT INTO meta (key, value) VALUES ('content_history', 'false');
+INSERT INTO run_invocations (run_id, invocation, phase, started_at, ended_at) VALUES ('m3b', 1, 'check', 15.0, 16.0);
+INSERT INTO run_steps (run_id, invocation, step, state, at) VALUES ('m3b', 1, 'collect_trap_mail', 'ok', 15.5);
+PRAGMA user_version = 2;";
+
+    #[test]
+    fn a_v2_database_upgrades_to_v3() {
+        let (dir, file) = database("v2-to-v3", &[M3B_SCHEMA, FACT_RUN, SCHEMA, M4_UPGRADE]);
+        assert!(!columns(&Connection::open(&file).unwrap(), "trap_collections").contains(&"invocation".to_string()));
+        let first = {
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(user_version(&store.db()), 3);
+            assert!(columns(&store.db(), "trap_collections").contains(&"invocation".to_string()));
+            let rows = store.trap_collections("m3b").unwrap();
+            assert_eq!(rows.len(), 1, "the row is kept");
+            assert_eq!((rows[0].invocation, rows[0].outcome, rows[0].at), (None, Some(Outcome::Complete), 15.0), "an old row keeps NULL");
+            assert_eq!(store.steps("m3b", 1).unwrap()[0].state, "ok", "M4's steps are kept");
+            assert!(!store.content_history().unwrap(), "content_history is not recomputed");
+            drop(store);
+            snapshot(&file)
+        };
+        drop(Store::open(&dir).unwrap());
+        assert_eq!(snapshot(&file), first, "opening again changes nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The migration to v3 fails after adding the column (a table named like the index the
+    /// migration creates makes it fail): the column is rolled back with everything else.
+    #[test]
+    fn a_failed_v3_migration_changes_nothing() {
+        let (dir, file) = database("failed-v3", &[M3B_SCHEMA, FACT_RUN, SCHEMA, M4_UPGRADE, "DROP INDEX trapmail_identity; CREATE TABLE trapmail_identity (x);"]);
+        let before = snapshot(&file);
+        assert!(Store::open(&dir).is_err());
+        assert_eq!(snapshot(&file), before);
+        let conn = Connection::open(&file).unwrap();
+        assert_eq!(user_version(&conn), 2);
+        assert!(!columns(&conn, "trap_collections").contains(&"invocation".to_string()));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn collection_rows_carry_their_invocation() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        let n = store.begin_invocation("r1", Phase::Check).unwrap();
+        let mut report = MailboxReport::new("acct".into(), "INBOX", None);
+        report.uid_validity = Some(7);
+        store.record_check_step("r1", n, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", Some(n), &report, None)).unwrap();
+        store.add_collection("r1", None, &report, None).unwrap();
+        let tagged: Vec<Option<i64>> = store.trap_collections("r1").unwrap().iter().map(|r| r.invocation).collect();
+        assert_eq!(tagged, vec![Some(n), None], "in the order written");
+        // The rows and the step row commit together: a write whose step row cannot be added
+        // (the step is already recorded) leaves no row behind
+        let again = store.record_check_step("r1", n, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", Some(n), &report, None));
+        assert!(again.is_err());
+        assert_eq!(store.trap_collections("r1").unwrap().len(), 2, "the row of the failed write was rolled back");
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2278,7 +2355,7 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
         };
         let mut report = MailboxReport::new("acct".into(), "INBOX", None);
         report.record(Outcome::Complete);
-        superseded(store.record_check_step("r1", old, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", &report, None)));
+        superseded(store.record_check_step("r1", old, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", Some(old), &report, None)));
         superseded(store.record_check_step("r1", old, Step::AgentCheck, StepState::Ok, |tx| tx.set_result("r1", "_control", "alive", "{}")));
         superseded(store.record_check_step("r1", old, Step::AttachmentCheck, StepState::Skipped, |_| Ok(())));
         superseded(store.fail_check("r1", old, Step::AgentCheck, Failure::Connect));
@@ -2291,7 +2368,7 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
         }));
         assert_eq!(dump(&store), before, "nothing was written");
         // The newer check writes as usual
-        store.record_check_step("r1", new, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", &report, None)).unwrap();
+        store.record_check_step("r1", new, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", Some(new), &report, None)).unwrap();
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

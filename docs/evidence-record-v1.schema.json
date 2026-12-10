@@ -98,6 +98,7 @@
       "type": "object",
       "required": [
         "headline",
+        "exit_code",
         "tests",
         "worked",
         "partly_worked",
@@ -113,6 +114,16 @@
             "at_risk",
             "no_problems_found",
             "cant_tell"
+          ]
+        },
+        "exit_code": {
+          "type": "integer",
+          "description": "The run's code with --exit-codes: 3 at risk; else 4 if a step of the send or of the latest check failed, or a trap-mailbox read that decided the verdict failed; else 5 can't tell; else 0. 0 does not mean every test was judged.",
+          "enum": [
+            0,
+            3,
+            4,
+            5
           ]
         },
         "tests": {

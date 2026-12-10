@@ -656,6 +656,17 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_mailbox_is_a_complete_read() {
+        let examine = "* FLAGS (\\Seen)\r\n* 0 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY 7] UIDs valid\r\na2 OK [READ-ONLY] EXAMINE completed\r\n";
+        let (c, sent) = read_script(&format!("{LOGIN_OK}{examine}* SEARCH\r\na3 OK SEARCH completed\r\n{}", logout(4)));
+        assert!(!sent.contains("UID FETCH"), "nothing to fetch: {sent}");
+        assert_eq!(c.mailboxes.len(), 1, "an empty mailbox still has its report");
+        let r = &c.mailboxes[0];
+        assert_eq!((r.outcome, r.uid_validity, r.messages_read, r.missing_uids), (Outcome::Complete, Some(7), 0, 0));
+        assert!(c.mail.is_empty());
+    }
+
+    #[test]
     fn missing_uidvalidity_fails_the_collection() {
         let examine = "* FLAGS (\\Seen)\r\n* 2 EXISTS\r\n* 0 RECENT\r\na2 OK [READ-ONLY] EXAMINE completed\r\n";
         let (c, sent) = read_script(&format!("{LOGIN_OK}{examine}{}", logout(3)));

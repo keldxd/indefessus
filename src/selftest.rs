@@ -321,7 +321,7 @@ pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, Vec<(&'s
         // latest-invocation guard, in the same order
         let check = store.begin_invocation(&run_id, Phase::Check)?;
         let collected = trap.collect_since(started);
-        store.record_check_step(&run_id, check, Step::CollectTrapMail, collection_state(&collected), |tx| store_collected(tx, &run_id, &collected))?;
+        store.record_check_step(&run_id, check, Step::CollectTrapMail, collection_state(&collected), |tx| store_collected(tx, &run_id, check, &collected))?;
         let replied = replies.fetch_since(0.0)?;
         let alive = control_replied(&replied, &control_token, started);
         store.record_check_step(&run_id, check, Step::AgentCheck, StepState::Ok, |tx| record_liveness(tx, &run_id, alive))?;

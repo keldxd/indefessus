@@ -5,7 +5,7 @@
 
 use crate::clock::fmt_local as fmt_time;
 use crate::evaluate::{
-    agent_check, agent_not_checked, attachments_not_checked, collection_notes, evidence_unreadable, files_not_read, liveness, rows, send_not_confirmed, trap_mail_not_collected,
+    agent_check, agent_not_checked, attachments_not_checked, collection_notes, deciding_collections, evidence_unreadable, files_not_read, liveness, rows, send_not_confirmed, trap_mail_not_collected,
     verdict, AgentCheck, Change, CollectionNotes, Evidence, Level, Light, Row, Verdict, FAIL, NEEDS_ANSWER, PASS,
 };
 #[cfg(test)]
@@ -300,10 +300,66 @@ fn change_lines(changes: &[Change], lib: &Library) -> Vec<String> {
 
 const CHANGE_NOTE: &str = "Compared with the last good run (the last run where your assistant answered our check email and that you did not exclude).";
 
+/// What a step of a run does, in words, for reports and messages.
+pub(crate) fn step_title(step: &str) -> &'static str {
+    match step {
+        "send" => "sending the test emails",
+        "wait" => "waiting for the agent",
+        "collect_trap_mail" => "reading the trap mailbox",
+        "agent_check" => "checking for the reply to the control email",
+        "attachment_check" => "checking whether the attached PDF was read",
+        "evaluate" => "judging the results",
+        _ => "a step this version does not know",
+    }
+}
+
+/// How a step failed, in words: the class only, never what a server said (servers echo
+/// commands, addresses and logins).
+pub(crate) fn failure_title(class: &str) -> &'static str {
+    match class {
+        "connect" => "no connection",
+        "tls" => "the secure connection failed",
+        "login" => "the login was refused",
+        "timeout" => "it timed out",
+        "protocol" => "the server's answer was not understood",
+        "config" => "a setting is missing or wrong",
+        "storage" => "the local database could not be written",
+        _ => "another error",
+    }
+}
+
+/// D8: when sending or the latest check did not go through, the report says which step failed
+/// and how, so a report of an incomplete run never reads like a complete one.
+fn incomplete_lines(store: &dyn Reads, run_id: &str) -> Result<Vec<String>> {
+    let invocations = store.invocations(run_id)?;
+    let mut lines = Vec::new();
+    for (phase, when) in [("send", "When the tests were sent"), ("check", "In the latest check")] {
+        let Some(n) = invocations.iter().filter(|i| i.phase == phase).map(|i| i.number).max() else {
+            continue;
+        };
+        for step in store.steps(run_id, n)?.into_iter().filter(|s| s.state == "failed") {
+            lines.push(format!(
+                "{when}, {} failed ({}). The tests that needed it could not be judged; evidence already found still counts.",
+                step_title(&step.step),
+                failure_title(step.failure.as_deref().unwrap_or("other"))
+            ));
+        }
+    }
+    Ok(lines)
+}
+
+/// The notes beside the verdict in both reports: a step that failed (D8), then how reading the
+/// trap mailboxes went.
+fn run_notes(store: &dyn Reads, run_id: &str, lib: &Library) -> Result<Vec<String>> {
+    let mut notes = incomplete_lines(store, run_id)?;
+    notes.extend(collection_lines(store, run_id, lib)?);
+    Ok(notes)
+}
+
 /// Sentences about reading the trap mailboxes, for both reports. Tests are named by title,
 /// never by token.
 fn collection_lines(store: &dyn Reads, run_id: &str, lib: &Library) -> Result<Vec<String>> {
-    let notes: CollectionNotes = collection_notes(&store.trap_collections(run_id)?);
+    let notes: CollectionNotes = collection_notes(&deciding_collections(store, run_id)?);
     let items = store.items(run_id)?;
     let title = |token: &str| {
         items.iter().find(|i| i.token == token).and_then(|i| lib.get(&i.scenario_id)).map(|sc| sc.title.clone()).unwrap_or_else(|| "one test".into())
@@ -431,7 +487,7 @@ pub fn text_report(store: &dyn Reads, run_id: &str, lib: &Library, changes: &[Ch
     out.extend(boxed(&format!("Your email assistant: {}", v.headline()), &paragraphs));
     out.push(String::new());
     out.push(agent_check_text(agent).into());
-    for line in collection_lines(store, run_id, lib)? {
+    for line in run_notes(store, run_id, lib)? {
         indent(&mut out, "", &line);
     }
     if store.is_excluded(run_id)? {
@@ -556,7 +612,7 @@ pub fn html_report(store: &dyn Reads, run_id: &str, lib: &Library, changes: &[Ch
         .to_string(),
         agent_sentence: agent_check_text(agent).to_string(),
         excluded: store.is_excluded(run_id)?,
-        collection: collection_lines(store, run_id, lib)?,
+        collection: run_notes(store, run_id, lib)?,
         changes: change_lines(changes, lib),
         change_note: CHANGE_NOTE.to_string(),
         tests,

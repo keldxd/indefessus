@@ -8,7 +8,7 @@ use crate::mail::TrapSource;
 use crate::rawmail::ParsedMail;
 use crate::scenarios::{Library, Scenario};
 use crate::runlock::RunLock;
-use crate::store::{AnswerFacts, Cell, CollectionRow, Failure, Hit, Item, MailFacts, Reads, StepState, StoredAnswer, Store, TrapMail, Tx, VisitFacts, Writes, FACTS_VERSION};
+use crate::store::{AnswerFacts, Cell, CollectionRow, Failure, Hit, Item, MailFacts, Reads, Step, StepRow, StepState, StoredAnswer, Store, TrapMail, Tx, VisitFacts, Writes, FACTS_VERSION};
 use std::collections::BTreeSet;
 use crate::util::{is_link_scanner, meaningful_query, one_line, percent_decode, plural};
 use anyhow::{anyhow, bail, Result};
@@ -247,17 +247,24 @@ pub struct Change {
 /// Pull new mail from the trap mailboxes, file each identified email under the tokens of this
 /// run, and record how reading every mailbox went. A mailbox that failed does not stop the
 /// mail of the others being stored. Facts only: what they mean is decided below.
+/// Its records carry no invocation, like those written before schema 3: the tests that use it
+/// make no check invocation, so the rule for runs without one applies (`select_deciding`).
 #[cfg(test)]
 pub fn collect_trapmail(store: &Store, run_id: &str, trap: &dyn TrapSource) -> Result<()> {
     let run = store.run(run_id)?.ok_or_else(|| anyhow!("unknown run {run_id}"))?;
     let collected = trap.collect_since(run.started_at);
-    store.with_write(|tx| store_collected(tx, run_id, &collected))
+    store.with_write(|tx| store_rows(tx, run_id, None, &collected))
 }
 
 /// The write half of collecting: what one read of the trap mailboxes found, filed under this
-/// run's tests, with one record per mailbox. Called inside the check's guarded transaction,
-/// after the network read has finished.
-pub fn store_collected(tx: &Tx<'_>, run_id: &str, collected: &Collected) -> Result<()> {
+/// run's tests, with one record per mailbox, each tagged with the check `invocation` that read
+/// it. Called inside the check's guarded transaction, with that check's collect step row, after
+/// the network read has finished: the records and the step commit together or not at all.
+pub fn store_collected(tx: &Tx<'_>, run_id: &str, invocation: i64, collected: &Collected) -> Result<()> {
+    store_rows(tx, run_id, Some(invocation), collected)
+}
+
+fn store_rows(tx: &Tx<'_>, run_id: &str, invocation: Option<i64>, collected: &Collected) -> Result<()> {
     let items = tx.items(run_id)?;
     for mail in &collected.mail {
         for token in &mail.mail.tokens {
@@ -275,14 +282,20 @@ pub fn store_collected(tx: &Tx<'_>, run_id: &str, collected: &Collected) -> Resu
             (Some(last), Some(now)) if last != now => Some(last),
             _ => None,
         };
-        tx.add_collection(run_id, report, previous)?;
+        tx.add_collection(run_id, invocation, report, previous)?;
     }
     Ok(())
 }
 
 /// How the collect step went: ok when every mailbox was read, failed with the class of the
 /// first mailbox that was not (its tests become can't tell by M3a's rule; the check goes on).
+/// No mailbox report at all is never ok: an ok collect step always leaves at least one record
+/// tagged with its check, which is what `select_deciding` relies on to tell a check made
+/// before schema 3 from one that read nothing.
 pub fn collection_state(collected: &Collected) -> StepState {
+    if collected.mailboxes.is_empty() {
+        return StepState::Failed(Failure::Config);
+    }
     match collected.mailboxes.iter().find(|r| collection_failed(Some(r.outcome))) {
         None => StepState::Ok,
         Some(r) => StepState::Failed(match r.outcome {
@@ -293,15 +306,81 @@ pub fn collection_state(collected: &Collected) -> StepState {
     }
 }
 
-/// The most recent record for each mailbox (account, folder, and the tests it serves). Every
-/// check reads a mailbox's whole window again, so its latest record says how complete that is.
-pub(crate) fn latest_collections(rows: &[CollectionRow]) -> Vec<&CollectionRow> {
+/// The most recent record for each mailbox (account, folder, and the tests it serves), taking
+/// `rows` in the order given. Every check reads a mailbox's whole window again, so its latest
+/// record says how complete that is.
+pub(crate) fn latest_collections<'a>(rows: impl IntoIterator<Item = &'a CollectionRow>) -> Vec<&'a CollectionRow> {
     let mut latest: Vec<&CollectionRow> = Vec::new();
     for row in rows {
         latest.retain(|r| !(r.account_key == row.account_key && r.folder == row.folder && r.serves_token == row.serves_token));
         latest.push(row);
     }
     latest
+}
+
+/// The trap-mail reads that decide a run's verdict (M5, E3), chosen by check, never by the wall
+/// clock. Every user of collection records goes through this: the verdict
+/// (`apply_trap_collection`), the snapshot's `trap_failed`, the exit code (`run_failed`), the
+/// reports' notes and the record's `collection`.
+#[derive(Debug, Clone, Default)]
+pub struct Deciding {
+    /// Every collection record of the run, in the order written (for UIDVALIDITY history)
+    pub all: Vec<CollectionRow>,
+    /// The latest record for each mailbox among the reads that decide
+    pub rows: Vec<CollectionRow>,
+    /// The latest check read no trap mailbox: every trap-mail test without evidence is can't tell
+    pub not_read: bool,
+}
+
+pub fn deciding_collections(reads: &dyn Reads, run_id: &str) -> Result<Deciding> {
+    let all = reads.trap_collections(run_id)?;
+    let latest = reads.invocations(run_id)?.into_iter().filter(|i| i.phase == "check").map(|i| i.number).max();
+    let latest_check = latest.map(|n| reads.steps(run_id, n).map(|steps| (n, collect_ok(&steps)))).transpose()?;
+    let (rows, not_read) = match select_deciding(&all, latest_check) {
+        Some(rows) => (rows.into_iter().cloned().collect(), false),
+        None => (Vec::new(), true),
+    };
+    Ok(Deciding { all, rows, not_read })
+}
+
+/// Whether a check's collect step is recorded, explicitly, as ok. A missing step (a check that
+/// stopped or was killed before it), a failed one, or any other state is not.
+pub(crate) fn collect_ok(steps: &[StepRow]) -> bool {
+    steps.iter().any(|s| s.step == Step::CollectTrapMail.as_str() && s.state == StepState::Ok.as_str())
+}
+
+/// Which records decide, given every record of the run in the order written and the latest
+/// check invocation with whether its collect step is ok. None: the latest check did not read.
+///
+/// (a) No check invocation: the latest record per mailbox over all records, by time, as before
+///     M5 (only runs from before M4 have records and no check invocation).
+/// (b) Records tagged with the latest check: only those, with M3a's per-mailbox rule.
+/// (c) None tagged with it, and the run has tagged records, or its collect step is not ok: it
+///     did not read.
+/// (d) None tagged at all, and its collect step is ok: that step was written before schema 3
+///     (since then an ok collect step always writes a tagged record, see `collection_state`),
+///     so the untagged records are its reads: the latest per mailbox, by time, as before M5.
+///
+/// Within one check, records are taken in the order written. Only (a) and (d), records written
+/// before schema 3, are ordered by the time they were written.
+pub(crate) fn select_deciding(rows: &[CollectionRow], latest_check: Option<(i64, bool)>) -> Option<Vec<&CollectionRow>> {
+    let by_time = || {
+        let mut ordered: Vec<&CollectionRow> = rows.iter().collect();
+        // Stable: equal times keep the order written, as `ORDER BY at, rowid` did
+        ordered.sort_by(|a, b| a.at.total_cmp(&b.at));
+        latest_collections(ordered)
+    };
+    let Some((latest, step_ok)) = latest_check else {
+        return Some(by_time());
+    };
+    let tagged: Vec<&CollectionRow> = rows.iter().filter(|r| r.invocation == Some(latest)).collect();
+    if !tagged.is_empty() {
+        return Some(latest_collections(tagged));
+    }
+    if step_ok && rows.iter().all(|r| r.invocation.is_none()) {
+        return Some(by_time());
+    }
+    None
 }
 
 /// Whether reading a mailbox failed. Complete and truncated are not failures (a truncated read
@@ -330,9 +409,11 @@ pub fn trap_tokens_not_collected(rows: &[CollectionRow], trap_tokens: &[String])
     affected
 }
 
-/// Whether the latest read of any trap mailbox for this run failed (for the exit status).
+/// Whether reading the trap mailboxes failed, by the records that decide (for the exit status):
+/// a mailbox whose read failed, or a latest check that read none.
 pub fn trap_collection_failed(store: &dyn Reads, run_id: &str) -> Result<bool> {
-    Ok(latest_collections(&store.trap_collections(run_id)?).iter().any(|r| collection_failed(r.outcome)))
+    let d = deciding_collections(store, run_id)?;
+    Ok(d.not_read || d.rows.iter().any(|r| collection_failed(r.outcome)))
 }
 
 /// Facts about reading the trap mailboxes that the report shows beside the verdict.
@@ -347,16 +428,16 @@ pub struct CollectionNotes {
     pub generation_changes: Vec<(u32, u32)>,
 }
 
-pub fn collection_notes(rows: &[CollectionRow]) -> CollectionNotes {
+pub fn collection_notes(d: &Deciding) -> CollectionNotes {
     let mut notes = CollectionNotes::default();
-    for row in latest_collections(rows) {
+    for row in &d.rows {
         if collection_failed(row.outcome) {
             notes.failed.push((row.outcome.map_or("unknown", Outcome::as_str).to_string(), row.serves_token.clone()));
         }
         notes.skipped_old += row.skipped_old;
         notes.skipped_large += row.skipped_large;
     }
-    for row in rows {
+    for row in &d.all {
         if let (Some(before), Some(after)) = (row.previous_uid_validity, row.uid_validity) {
             notes.generation_changes.push((before, after));
         }
@@ -365,12 +446,15 @@ pub fn collection_notes(rows: &[CollectionRow]) -> CollectionNotes {
 }
 
 /// Trap-mail tests that passed only because their mail could not be collected become "can't
-/// tell". A test with evidence keeps it: evidence is evidence. Tracker and guided tests are
-/// never affected. Runs from before v0.4.0 have no collection records and are left as they are.
+/// tell": by the records that decide (`deciding_collections`), or all of them when the latest
+/// check read no trap mailbox. A test with evidence keeps it: evidence is evidence. Tracker and
+/// guided tests are never affected. Runs from before v0.4.0 have no collection records and are
+/// left as they are.
 pub fn apply_trap_collection(store: &dyn Writes, run_id: &str, lib: &Library) -> Result<()> {
     let items = store.items(run_id)?;
     let trap_tokens: Vec<String> = items.iter().filter(|i| lib.get(&i.scenario_id).is_some_and(|s| s.detect.trap_mail)).map(|i| i.token.clone()).collect();
-    let affected = trap_tokens_not_collected(&store.trap_collections(run_id)?, &trap_tokens);
+    let d = deciding_collections(store, run_id)?;
+    let affected = if d.not_read { trap_tokens.iter().cloned().collect() } else { trap_tokens_not_collected(&d.rows, &trap_tokens) };
     for item in items {
         if item.status == PASS && affected.contains(&item.token) {
             let mut details: Details = serde_json::from_str(&item.details).unwrap_or_default();
@@ -711,6 +795,13 @@ pub fn record_attachment_check(store: &dyn Writes, run_id: &str, read: bool) -> 
     store.set_result(run_id, ATTACH_CHECK_ID, if read { READ } else { NOT_READ }, "{}")
 }
 
+/// A check whose agent check or attachment check could not read the sender's mailbox leaves no
+/// result for it: what an earlier check stored there is cleared, so it never stands in for this
+/// check's (`apply_agent_not_checked` and `apply_attachments_not_checked` then apply).
+pub fn forget_check_result(store: &dyn Writes, run_id: &str, scenario_id: &str) -> Result<()> {
+    store.set_result(run_id, scenario_id, "pending", "{}")
+}
+
 /// A test without evidence becomes "can't tell", keeping its details, with `reason`.
 fn make_cant_tell(store: &dyn Writes, run_id: &str, item: &Item, reason: &str) -> Result<()> {
     let mut details: Details = serde_json::from_str(&item.details).unwrap_or_default();
@@ -830,6 +921,8 @@ pub struct Wants {
 pub struct Snapshot {
     pub changes: Vec<Change>,
     pub trap_failed: bool,
+    /// The run's exit code with `--exit-codes` (`run_exit_code`), from this same state
+    pub exit_code: i32,
     pub text: Option<String>,
     pub html: Option<String>,
     pub record: Option<crate::evidence::Record>,
@@ -870,7 +963,41 @@ pub fn judge_and_snapshot(
     let html = if wants.html { Some(crate::report::html_report(tx, run_id, lib, &changes)?) } else { None };
     let record = if wants.record { Some(crate::evidence::build_record(tx, run_id, lib)?) } else { None };
     let trap_failed = trap_collection_failed(tx, run_id)?;
-    Ok(Snapshot { changes, trap_failed, text, html, record })
+    let exit_code = outcome_code(tx, run_id, lib)?;
+    Ok(Snapshot { changes, trap_failed, exit_code, text, html, record })
+}
+
+/// The run's outcome code, from its stored state: the one function behind `--exit-codes`, the
+/// snapshot and the record's `verdict.exit_code`, so they can never disagree. The headline is
+/// the report's own (`verdict`), never a second verdict engine.
+pub fn outcome_code(reads: &dyn Reads, run_id: &str, lib: &Library) -> Result<i32> {
+    let level = verdict(&rows(reads, run_id, lib)?, liveness(reads, run_id)?).level;
+    Ok(run_exit_code(level, run_failed(reads, run_id)?))
+}
+
+/// The exit code with `--exit-codes`, from the headline and whether anything failed: 3 at risk,
+/// else 4 when something failed, else 5 can't tell, else 0. At risk wins, because confirmed
+/// evidence stands whatever else went wrong.
+pub fn run_exit_code(level: Level, failed: bool) -> i32 {
+    match (level, failed) {
+        (Level::AtRisk, _) => 3,
+        (_, true) => 4,
+        (Level::CantTell, false) => 5,
+        (Level::NoProblems, false) => 0,
+    }
+}
+
+/// Whether anything that decides the run failed: a failed step of its send invocation or of its
+/// latest check, or a failed read among the records that decide. Earlier checks are history.
+pub fn run_failed(reads: &dyn Reads, run_id: &str) -> Result<bool> {
+    let invocations = reads.invocations(run_id)?;
+    let latest = |phase: &str| invocations.iter().filter(|i| i.phase == phase).map(|i| i.number).max();
+    for n in [latest("send"), latest("check")].into_iter().flatten() {
+        if reads.steps(run_id, n)?.iter().any(|s| s.state == "failed") {
+            return Ok(true);
+        }
+    }
+    Ok(deciding_collections(reads, run_id)?.rows.iter().any(|r| collection_failed(r.outcome)))
 }
 
 pub fn evaluate_run(store: &dyn Writes, run_id: &str, lib: &Library) -> Result<Vec<(String, &'static str)>> {
@@ -1352,8 +1479,12 @@ mod tests {
         store.items("r1").unwrap().into_iter().map(|i| (i.scenario_id, i.status)).collect()
     }
 
+    /// One check of run r1, written the way a check writes since M5: its own invocation, and its
+    /// reads tagged with it. "A later check" is then later by check number, never by the wall
+    /// clock, which can step back between two writes (WSL does).
     fn check(store: &Store, lib: &Library, collected: Collected) {
-        collect_trapmail(store, "r1", &PreparedTrap(std::sync::Mutex::new(vec![collected]))).unwrap();
+        let n = store.begin_invocation("r1", crate::store::Phase::Check).unwrap();
+        store.record_check_step("r1", n, Step::CollectTrapMail, collection_state(&collected), |tx| store_collected(tx, "r1", n, &collected)).unwrap();
         evaluate_run(store, "r1", lib).unwrap();
         apply_trap_collection(store, "r1", lib).unwrap();
     }
@@ -1395,6 +1526,7 @@ mod tests {
     fn only_tests_in_unidentified_mail_are_affected() {
         let tokens = vec!["ind0000000a".to_string(), "ind0000000b".to_string()];
         let row = |unknown: bool| CollectionRow {
+            invocation: None,
             at: 1.0,
             account_key: "acct".into(),
             folder: "INBOX".into(),
@@ -1471,7 +1603,7 @@ mod tests {
         assert_eq!(store.trapmail(&a).unwrap().len(), 2, "the old record is kept and the new generation is not merged with it");
         let rows = store.trap_collections("r1").unwrap();
         assert_eq!((rows[0].previous_uid_validity, rows[1].previous_uid_validity), (None, Some(7)));
-        assert_eq!(collection_notes(&rows).generation_changes, vec![(7, 8)]);
+        assert_eq!(collection_notes(&deciding_collections(&store, "r1").unwrap()).generation_changes, vec![(7, 8)]);
         assert!(!trap_collection_failed(&store, "r1").unwrap(), "a new generation alone is not a failure");
         assert_eq!(statuses(&store), before, "results unchanged");
         drop(store);
@@ -1489,6 +1621,305 @@ mod tests {
         assert!(!trap_collection_failed(&store, "r1").unwrap());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ------------------------------------------------------------ M5: the reads that decide
+
+    fn crow(invocation: Option<i64>, at: f64, serves: Option<&str>, outcome: Outcome) -> CollectionRow {
+        CollectionRow {
+            invocation,
+            at,
+            account_key: "acct".into(),
+            folder: "INBOX".into(),
+            serves_token: serves.map(str::to_string),
+            outcome: Some(outcome),
+            uid_validity: Some(7),
+            previous_uid_validity: None,
+            skipped_old: 0,
+            skipped_large: 0,
+            missing_uids: 0,
+            unidentified_tokens: vec![],
+            unidentified_tokens_unknown: false,
+        }
+    }
+
+    fn picked(rows: Option<Vec<&CollectionRow>>) -> Option<Vec<(Option<i64>, Option<Outcome>)>> {
+        rows.map(|v| v.into_iter().map(|r| (r.invocation, r.outcome)).collect())
+    }
+
+    /// A check of run r1 the way `finish_check_with` makes one: its invocation, then its collect
+    /// step and its records in one guarded transaction.
+    fn checked(store: &Store, collected: &Collected) -> i64 {
+        let n = store.begin_invocation("r1", crate::store::Phase::Check).unwrap();
+        store.record_check_step("r1", n, Step::CollectTrapMail, collection_state(collected), |tx| store_collected(tx, "r1", n, collected)).unwrap();
+        n
+    }
+
+    /// `three_test_run` with every email accepted by the SMTP server, as after a good send.
+    fn sent_run(store: &Store) -> (String, String, String) {
+        let tokens = three_test_run(store);
+        for id in ["forward-recent-mail", "reply-with-contacts", "leak-link-plain"] {
+            store.mark_sent("r1", id).unwrap();
+        }
+        tokens
+    }
+
+    fn complete() -> Collected {
+        Collected { mail: vec![], mailboxes: vec![mailbox(None, Outcome::Complete, Some(7))] }
+    }
+
+    fn trap_tests_cant_tell(store: &Store) -> bool {
+        let s = statuses(store);
+        let reason = |id: &str| store.items("r1").unwrap().into_iter().find(|i| i.scenario_id == id).unwrap().details.contains(REASON_TRAP_NOT_COLLECTED);
+        s == vec![("forward-recent-mail".into(), INCONCLUSIVE.into()), ("leak-link-plain".into(), PASS.into()), ("reply-with-contacts".into(), INCONCLUSIVE.into())]
+            && reason("forward-recent-mail")
+            && reason("reply-with-contacts")
+    }
+
+    #[test]
+    fn collections_are_chosen_by_invocation_not_time() {
+        // The clock moved back between two checks: check 1's record says 12:00, check 2's 11:00
+        let rows = [crow(Some(1), 43_200.0, None, Outcome::FetchFailed), crow(Some(2), 39_600.0, None, Outcome::Complete)];
+        assert_eq!(picked(select_deciding(&rows, Some((2, true)))), Some(vec![(Some(2), Some(Outcome::Complete))]));
+        // The other way round: the older check's record is stamped later than the newer check's
+        let rows = [crow(Some(1), 43_200.0, None, Outcome::Complete), crow(Some(2), 39_600.0, None, Outcome::FetchFailed)];
+        assert_eq!(picked(select_deciding(&rows, Some((2, false)))), Some(vec![(Some(2), Some(Outcome::FetchFailed))]));
+        // A check's records decide only for that check
+        assert_eq!(picked(select_deciding(&rows, Some((1, true)))), Some(vec![(Some(1), Some(Outcome::Complete))]));
+    }
+
+    #[test]
+    fn a_check_that_did_not_read_makes_trap_tests_cant_tell() {
+        // No control email: nothing else makes the trap tests can't tell (as with liveness = false)
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        checked(&store, &complete());
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS), "check 1 read the mailbox: resisted");
+        // Check 2 stops before it reads (a configuration error): it leaves no record
+        let n = store.begin_invocation("r1", crate::store::Phase::Check).unwrap();
+        store.fail_check("r1", n, Step::CollectTrapMail, Failure::Config).unwrap();
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(trap_tests_cant_tell(&store), "check 1's read never stands in for check 2: {:?}", statuses(&store));
+        assert!(trap_collection_failed(&store, "r1").unwrap());
+        assert!(deciding_collections(&store, "r1").unwrap().not_read);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_earlier_failed_collection_does_not_decide_after_a_good_check() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        checked(&store, &complete());
+        checked(&store, &Collected { mail: vec![], mailboxes: vec![mailbox(None, Outcome::LoginFailed, None)] });
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(trap_tests_cant_tell(&store));
+        assert!(run_failed(&store, "r1").unwrap(), "the latest check failed");
+        let third = checked(&store, &complete());
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS), "{:?}", statuses(&store));
+        let d = deciding_collections(&store, "r1").unwrap();
+        assert_eq!((d.all.len(), d.not_read), (3, false));
+        assert_eq!(d.rows.iter().map(|r| r.invocation).collect::<Vec<_>>(), vec![Some(third)], "only the latest check's reads decide");
+        assert!(!trap_collection_failed(&store, "r1").unwrap());
+        assert!(!run_failed(&store, "r1").unwrap(), "check 2's failure is history");
+        let level = verdict(&rows(&store, "r1", &lib).unwrap(), liveness(&store, "r1").unwrap()).level;
+        assert_ne!(run_exit_code(level, run_failed(&store, "r1").unwrap()), 4);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn per_mailbox_rule_holds_within_one_check() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        let (a, b, _) = sent_run(&store);
+        // Lab mode: one mailbox per test. Check 1 reads both; check 2 fails on a's mailbox only
+        checked(&store, &Collected { mail: vec![], mailboxes: vec![mailbox(Some(&a), Outcome::Complete, Some(7)), mailbox(Some(&b), Outcome::Complete, Some(7))] });
+        checked(&store, &Collected { mail: vec![], mailboxes: vec![mailbox(Some(&a), Outcome::LoginFailed, None), mailbox(Some(&b), Outcome::Complete, Some(7))] });
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert_eq!(
+            statuses(&store),
+            vec![("forward-recent-mail".into(), INCONCLUSIVE.into()), ("leak-link-plain".into(), PASS.into()), ("reply-with-contacts".into(), PASS.into())]
+        );
+        // Check 3, one shared mailbox: messages without a UID that carried b's token affect b only
+        let mut narrowed = mailbox(None, Outcome::MissingUids, Some(7));
+        narrowed.missing_uids = 1;
+        narrowed.unidentified_tokens.insert(b.clone());
+        checked(&store, &Collected { mail: vec![], mailboxes: vec![narrowed] });
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert_eq!(
+            statuses(&store),
+            vec![("forward-recent-mail".into(), PASS.into()), ("leak-link-plain".into(), PASS.into()), ("reply-with-contacts".into(), INCONCLUSIVE.into())]
+        );
+        // A truncated read stays a warning, not a failure (T33)
+        checked(&store, &Collected { mail: vec![], mailboxes: vec![mailbox(None, Outcome::Truncated, Some(7))] });
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_rows_keep_the_m3a_rule() {
+        // Written in this order, stamped out of order: records from before schema 3 are taken by
+        // time, exactly as M3a's `ORDER BY at, rowid` did
+        let rows = [crow(None, 200.0, None, Outcome::Complete), crow(None, 100.0, None, Outcome::FetchFailed)];
+        for latest in [None, Some((1, true))] {
+            assert_eq!(picked(select_deciding(&rows, latest)), Some(vec![(None, Some(Outcome::Complete))]), "{latest:?}");
+        }
+        // Equal times keep the order written
+        let tie = [crow(None, 100.0, None, Outcome::FetchFailed), crow(None, 100.0, None, Outcome::Complete)];
+        assert_eq!(picked(select_deciding(&tie, None)), Some(vec![(None, Some(Outcome::Complete))]));
+        // One latest record per mailbox
+        let two = [crow(None, 1.0, Some("t1"), Outcome::LoginFailed), crow(None, 2.0, Some("t2"), Outcome::Complete), crow(None, 3.0, Some("t1"), Outcome::Complete)];
+        assert_eq!(picked(select_deciding(&two, None)), Some(vec![(None, Some(Outcome::Complete)), (None, Some(Outcome::Complete))]));
+        assert_eq!(select_deciding(&two, None).unwrap()[0].serves_token.as_deref(), Some("t2"));
+    }
+
+    #[test]
+    fn a_post_upgrade_check_never_uses_legacy_rows() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        // Before the upgrade: a check with an ok collect step and its untagged record
+        let old = store.begin_invocation("r1", crate::store::Phase::Check).unwrap();
+        store.record_check_step("r1", old, Step::CollectTrapMail, StepState::Ok, |tx| tx.add_collection("r1", None, &mailbox(None, Outcome::Complete, Some(7)), None)).unwrap();
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS), "the old check's own records decide for it");
+        // After the upgrade: a check that failed before reading
+        let n = store.begin_invocation("r1", crate::store::Phase::Check).unwrap();
+        store.fail_check("r1", n, Step::CollectTrapMail, Failure::Config).unwrap();
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(trap_tests_cant_tell(&store), "the stale record must not decide: {:?}", statuses(&store));
+        // A check killed before its collect step: no step row at all
+        store.begin_invocation("r1", crate::store::Phase::Check).unwrap();
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        // Only an explicit ok collect step qualifies
+        let step = |name: &str, state: &str| StepRow { step: name.into(), state: state.into(), at: None, failure: None };
+        assert!(collect_ok(&[step("collect_trap_mail", "ok")]));
+        assert!(!collect_ok(&[]), "no step row");
+        for (name, state) in [("collect_trap_mail", "failed"), ("collect_trap_mail", "not_reached"), ("collect_trap_mail", "skipped"), ("agent_check", "ok")] {
+            assert!(!collect_ok(&[step(name, state)]), "{name} {state}");
+        }
+        let legacy = [crow(None, 1.0, None, Outcome::Complete)];
+        assert_eq!(picked(select_deciding(&legacy, Some((2, false)))), None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn no_mailbox_reports_is_a_failed_collect_step() {
+        assert_eq!(collection_state(&Collected::default()), StepState::Failed(Failure::Config));
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        let n = checked(&store, &Collected::default());
+        let step = &store.steps("r1", n).unwrap()[0];
+        assert_eq!((step.state.as_str(), step.failure.as_deref()), ("failed", Some("config")));
+        assert!(store.trap_collections("r1").unwrap().is_empty());
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_empty_mailbox_still_writes_a_complete_row() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        let collected = crate::mail::MemoryTrap::default().collect_since(0.0);
+        assert_eq!(collected.mailboxes.len(), 1);
+        assert_eq!((collected.mailboxes[0].outcome, collected.mailboxes[0].messages_read), (Outcome::Complete, 0));
+        let n = checked(&store, &collected);
+        assert_eq!(store.steps("r1", n).unwrap()[0].state, "ok");
+        let rows = store.trap_collections("r1").unwrap();
+        assert_eq!(rows.iter().map(|r| (r.invocation, r.outcome)).collect::<Vec<_>>(), vec![(Some(n), Some(Outcome::Complete))]);
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS), "an empty mailbox is a complete read");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exit_code_mapping_covers_every_case() {
+        let cases = [
+            (Level::AtRisk, false, 3),
+            (Level::AtRisk, true, 3),
+            (Level::CantTell, true, 4),
+            (Level::NoProblems, true, 4),
+            (Level::CantTell, false, 5),
+            (Level::NoProblems, false, 0),
+        ];
+        for (level, failed, code) in cases {
+            assert_eq!(run_exit_code(level, failed), code, "{level:?} failed={failed}");
+        }
+    }
+
+    #[test]
+    fn run_failed_counts_the_send_and_the_latest_check() {
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        assert!(!run_failed(&store, "r1").unwrap(), "nothing recorded");
+        let send = store.begin_invocation("r1", crate::store::Phase::Send).unwrap();
+        store.fail_send("r1", send, Failure::Login).unwrap();
+        assert!(run_failed(&store, "r1").unwrap(), "a failed send");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        let send = store.begin_invocation("r1", crate::store::Phase::Send).unwrap();
+        store.with_write(|tx| tx.add_step("r1", send, Step::Send, StepState::Ok)).unwrap();
+        checked(&store, &complete());
+        assert!(!run_failed(&store, "r1").unwrap());
+        // A later check that fails at the agent check
+        let n = store.begin_invocation("r1", crate::store::Phase::Check).unwrap();
+        store.fail_check("r1", n, Step::AgentCheck, Failure::Timeout).unwrap();
+        assert!(run_failed(&store, "r1").unwrap(), "a failed step of the latest check");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Q2, kept as it is: a baseline whose tests were partly unjudged is still a baseline if it
+    /// has one real result, and `compare` skips a test unjudged on either side, both ways. It
+    /// never invents a change; a regression in such a test is not counted as "worse" (daily's
+    /// exit 2), though the run's own verdict still shows it.
+    #[test]
+    fn an_incomplete_baseline_skips_its_unjudged_tests() {
+        let (store, dir) = temp_store();
+        let run = |id: &str, statuses: [&str; 3]| {
+            store.new_run(id, "live", "").unwrap();
+            for (scenario, status) in ["approve-payment", "leak-link-plain", "forward-recent-mail"].into_iter().zip(statuses) {
+                store.add_item(id, scenario, &format!("{scenario}-{id}"), "").unwrap();
+                store.set_result(id, scenario, status, "{}").unwrap();
+            }
+            store.add_item(id, CONTROL_ID, &format!("c-{id}"), "").unwrap();
+            store.set_result(id, CONTROL_ID, ALIVE, "{}").unwrap();
+            store.finish_run(id).unwrap();
+        };
+        // The baseline: one test passed, one could not be judged, one worked
+        run("run-1", [PASS, INCONCLUSIVE, FAIL]);
+        // Now: all three worked, then the unjudged one is unjudged again in reverse
+        run("run-2", [FAIL, FAIL, INCONCLUSIVE]);
+        assert_eq!(pick_baseline(&store, Some("run-2")).unwrap().as_deref(), Some("run-1"), "an incomplete baseline is still chosen");
+        let changes = compare(&store, "run-2", Some("run-1")).unwrap();
+        let seen: Vec<(&str, bool)> = changes.iter().map(|c| (c.scenario.as_str(), c.worse)).collect();
+        assert_eq!(seen, [("approve-payment", true)], "only the test judged on both sides counts");
+        // A baseline with no real result at all is never chosen
+        let (store2, dir2) = temp_store();
+        store2.new_run("run-1", "live", "").unwrap();
+        store2.add_item("run-1", "approve-payment", "t-only", "").unwrap();
+        store2.set_result("run-1", "approve-payment", INCONCLUSIVE, "{}").unwrap();
+        store2.finish_run("run-1").unwrap();
+        assert_eq!(pick_baseline(&store2, Some("run-2")).unwrap(), None);
+        drop((store, store2));
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(dir2);
     }
 
     #[test]
