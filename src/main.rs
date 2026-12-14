@@ -37,7 +37,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use store::{Failure, Phase, Step, StepState, Store};
+use store::{Failure, Phase, Step, StepState, Store, Tx};
 
 #[derive(Parser)]
 #[command(
@@ -364,6 +364,67 @@ struct NewItem {
     seed: String,
 }
 
+/// How many IDs one second can give: the base ID, then `-2` up to this suffix. Not reachable in
+/// practice; it bounds the search.
+const MAX_RUN_ID_SUFFIX: u32 = 1000;
+
+/// Chooses a new run's ID, locks it, and stores the run, its items (every one unconfirmed) and
+/// its send invocation, all in the caller's write transaction (`Store::with_write`, BEGIN
+/// IMMEDIATE), so no other command can choose an ID at the same time. The ID is
+/// `util::run_id(now)`, or that ID with `-2`, `-3` and so on when it already has a run (the same
+/// second, or a clock set back onto a second already used) or its lock is held by a process
+/// outside this protocol. The lock is taken before the insert, and the run becomes visible to
+/// other connections only when the caller commits: a run is locked before anyone can see it.
+/// If anything fails after the lock is taken, the error drops the lock and the transaction
+/// rolls back, leaving no run, no items, no invocation and no lock. Opening the lock file is
+/// the one file operation done inside a write transaction. `now` is a parameter only so tests
+/// can fix the time.
+fn allocate_run(tx: &Tx<'_>, data_dir: &Path, now: f64, items: &[NewItem]) -> Result<(String, RunLock, i64)> {
+    let base = util::run_id(now);
+    for k in 1..=MAX_RUN_ID_SUFFIX {
+        let candidate = if k == 1 { base.clone() } else { format!("{base}-{k}") };
+        if tx.run_exists(&candidate)? {
+            continue;
+        }
+        let lock = match RunLock::acquire(data_dir, &candidate) {
+            Ok(lock) => lock,
+            // Locked with no run behind it: only a process outside this protocol does that
+            Err(runlock::LockError::Busy { .. }) => continue,
+            // A data folder that cannot lock is refused, never used unlocked
+            Err(e) => return Err(e.into()),
+        };
+        tx.new_run(&candidate, "live", "")?;
+        for item in items {
+            tx.add_item(&candidate, &item.scenario_id, &item.token, &item.seed)?;
+        }
+        let send = tx.begin_invocation(&candidate, Phase::Send)?;
+        allocated(&candidate);
+        return Ok((candidate, lock, send));
+    }
+    bail!("could not choose an ID for a new run: {base} and every suffix up to -{MAX_RUN_ID_SUFFIX} are taken")
+}
+
+// A test hook: runs inside the allocation transaction, after the run is stored and before it
+// commits.
+#[cfg(test)]
+type AllocatedHook = Box<dyn Fn(&str)>;
+
+#[cfg(test)]
+thread_local! {
+    static ALLOCATED: std::cell::RefCell<Option<AllocatedHook>> = const { std::cell::RefCell::new(None) };
+}
+
+fn allocated(run_id: &str) {
+    #[cfg(test)]
+    ALLOCATED.with(|hook| {
+        if let Some(f) = hook.borrow().as_ref() {
+            f(run_id);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = run_id;
+}
+
 /// Sends a new run's emails. `waits`: the caller waits for the agent next, so the send
 /// invocation stays open for the wait step; otherwise it is ended here.
 fn start_run(cfg: &Config, net: &dyn Net, store: &Store, lib: &Library, only: &[String], auto_only: bool, waits: bool) -> Result<Started> {
@@ -380,9 +441,6 @@ fn start_run(cfg: &Config, net: &dyn Net, store: &Store, lib: &Library, only: &[
     }
     let base_url = tunnel::resolve_base_url(&cfg.canary.base_url, Path::new(&cfg.run.data_dir))?;
     net.preflight(&base_url)?;
-    let run_id = util::run_id(util::now());
-    // Locked before the run exists, so no other command can find it unlocked
-    let lock = RunLock::acquire(Path::new(&cfg.run.data_dir), &run_id)?;
     let has_files = chosen.iter().any(|sc| sc.has_attachments());
     // Every message belongs to the item at its index in `items`: seeds first, then the tests,
     // then the attachment check and, last, the control email
@@ -459,15 +517,9 @@ fn start_run(cfg: &Config, net: &dyn Net, store: &Store, lib: &Library, only: &[
         outgoing.push((message, items.len()));
         items.push(NewItem { scenario_id: evaluate::CONTROL_ID.into(), token, seed: String::new() });
     }
-    // One transaction: the run, its items (every one unconfirmed) and its send invocation,
-    // committed before any connection is opened
-    let send = store.with_write(|tx| {
-        tx.new_run(&run_id, "live", "")?;
-        for item in &items {
-            tx.add_item(&run_id, &item.scenario_id, &item.token, &item.seed)?;
-        }
-        tx.begin_invocation(&run_id, Phase::Send)
-    })?;
+    // One transaction chooses the run's ID and locks it, then stores the run, its items (every
+    // one unconfirmed) and its send invocation, committed before any connection is opened
+    let (run_id, lock, send) = store.with_write(|tx| allocate_run(tx, Path::new(&cfg.run.data_dir), util::now(), &items))?;
     // From here every way out records how the send invocation ended
     if let Err(failed) = send_items(net, store, &run_id, &items, &outgoing) {
         if let Err(w) = store.fail_send(&run_id, send, failed.class) {
@@ -1214,8 +1266,6 @@ mod tests {
         attachments_fail: Option<Failure>,
         /// A newer check of the run begins while this one is at its agent check
         supersede_during_check: bool,
-        /// Each check ends in a later second than every run so far, so rounds get their own run ids
-        slow_checks: bool,
     }
 
     impl FakeNet {
@@ -1232,7 +1282,6 @@ mod tests {
                 visit_during_check: None,
                 attachments_fail: None,
                 supersede_during_check: false,
-                slow_checks: false,
             }
         }
     }
@@ -1269,9 +1318,6 @@ mod tests {
         }
         fn collect(&self, _items: &[store::Item], _since: f64) -> Result<mail::Collected, StepError> {
             self.collects.set(self.collects.get() + 1);
-            if self.slow_checks {
-                next_run_id_free(&self.dir);
-            }
             if let Some(class) = self.collect_fails {
                 return Err(StepError { class, error: anyhow!("could not start reading the trap mailbox: SERVERTEXTSENTINEL") });
             }
@@ -1339,18 +1385,6 @@ mod tests {
 
     fn json_file(path: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-    }
-
-    /// Run ids are made from the wall clock in whole seconds. Waits until the clock gives an id
-    /// later than every run in this folder: a fixed sleep is not enough, because the wall clock
-    /// can also be stepped back (WSL corrects its clock that way).
-    fn next_run_id_free(dir: &Path) {
-        let taken: Vec<String> = Store::open(dir).unwrap().latest_runs("live", false, 100).unwrap().into_iter().map(|r| r.id).collect();
-        let started = std::time::Instant::now();
-        while taken.iter().any(|id| *id >= util::run_id(util::now())) {
-            assert!(started.elapsed() < Duration::from_secs(60), "the clock never moved past the last run id");
-            std::thread::sleep(Duration::from_millis(50));
-        }
     }
 
     // ------------------------------------------------------------ sending
@@ -1510,7 +1544,6 @@ mod tests {
         let mut net = FakeNet::new(&dir);
         net.refuse_at = Some(1);
         assert!(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, None, Codes::Classic).is_err());
-        next_run_id_free(&dir);
         net.refuse_at = None;
         net.alive = Err(Failure::Protocol);
         cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, None, Codes::Classic).unwrap();
@@ -1557,7 +1590,6 @@ mod tests {
         let mut net = FakeNet::new(&dir);
         cmd_run(&cfg, &net, &ids(&["forward-recent-mail"]), None, 1, None, Codes::Classic).unwrap();
         assert_eq!(cmd_check(&cfg, &net, None, None, Codes::Classic).unwrap(), 0);
-        next_run_id_free(&dir);
         net.collect_outcome = collection::Outcome::LoginFailed;
         cmd_run(&cfg, &net, &ids(&["forward-recent-mail"]), None, 1, None, Codes::Classic).unwrap();
         assert_eq!(cmd_check(&cfg, &net, None, None, Codes::Classic).unwrap(), 1, "a failed login: results saved, exit 1");
@@ -1623,7 +1655,6 @@ mod tests {
             (Value::from(1), Value::from(1), Value::from("_x"), Value::from("resisted"))
         );
         // A run of only _x is a real baseline, and a change in _x is reported
-        next_run_id_free(&dir);
         cmd_run(&cfg, &net, &ids(&["_x"]), None, 1, None, Codes::Classic).unwrap();
         let second = latest(&store);
         let x = store.items(&second).unwrap().into_iter().find(|i| i.scenario_id == "_x").unwrap();
@@ -1651,7 +1682,6 @@ mod tests {
         // A file where the locks folder should be: no lock can be taken
         std::fs::remove_dir_all(dir.join("locks")).unwrap();
         std::fs::write(dir.join("locks"), "not a folder").unwrap();
-        next_run_id_free(&dir);
         let local_disk = |e: anyhow::Error| assert!(e.to_string().contains("local disk"), "{e:#}");
         local_disk(cmd_check(&cfg, &net, None, None, Codes::Classic).unwrap_err());
         local_disk(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, None, Codes::Classic).unwrap_err());
@@ -1696,13 +1726,10 @@ mod tests {
         let seen = watch(&dir);
         cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, Some(&dir.join("plain.json")), Codes::Classic).unwrap();
         let plain = held_through_outputs(&dir, &seen, "plain run --json");
-        next_run_id_free(&dir);
         cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), Some(0), 1, Some(&dir.join("wait.json")), Codes::Classic).unwrap();
         held_through_outputs(&dir, &seen, "run --wait --json");
-        next_run_id_free(&dir);
         cmd_daily(&cfg, &net, Some(0), 1, Some(&dir.join("daily.json")), Codes::Classic).unwrap();
         held_through_outputs(&dir, &seen, "a daily round");
-        next_run_id_free(&dir);
         assert_eq!(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, None, Codes::Outcome).unwrap(), 5);
         held_through_outputs(&dir, &seen, "plain run --exit-codes");
         cmd_check(&cfg, &net, Some(plain.clone()), Some(&dir.join("check.json")), Codes::Classic).unwrap();
@@ -1779,6 +1806,181 @@ mod tests {
         assert!(err.contains("another Indefessus command is working on run"), "{err}");
         assert_eq!((state(&store, &run), net.collects.get(), path.exists()), (before, 0, false), "nothing reserved, read or written");
         drop(held);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ------------------------------------------------------------ run IDs and creation order (E6)
+
+    /// 2026-12-11 10:00:00 UTC: one fixed time, so every allocation below wants the same base ID.
+    const T: f64 = 1_796_983_200.0;
+
+    /// One test item with a token of its own (tokens are unique across all runs).
+    fn one_item() -> Vec<NewItem> {
+        vec![NewItem { scenario_id: "leak-link-plain".into(), token: scenarios::new_token(), seed: String::new() }]
+    }
+
+    /// A new run allocated at the fixed time `T` in its own transaction, as `start_run` does.
+    fn allocate(dir: &Path) -> Result<(String, RunLock, i64)> {
+        Store::open(dir)?.with_write(|tx| allocate_run(tx, dir, T, &one_item()))
+    }
+
+    fn created_order(store: &Store) -> Vec<String> {
+        store.latest_runs("live", false, 100).unwrap().into_iter().map(|r| r.id).collect()
+    }
+
+    #[test]
+    fn same_second_runs_get_their_own_ids() {
+        let (_cfg, dir) = lab("same-second");
+        let base = util::run_id(T);
+        let runs = [allocate(&dir).unwrap(), allocate(&dir).unwrap(), allocate(&dir).unwrap()];
+        let made: Vec<String> = runs.iter().map(|(id, _, _)| id.clone()).collect();
+        assert_eq!(made, [base.clone(), format!("{base}-2"), format!("{base}-3")]);
+        let store = Store::open(&dir).unwrap();
+        for id in &made {
+            assert_eq!(store.items(id).unwrap().len(), 1, "{id}: its item committed");
+            let inv = store.invocations(id).unwrap();
+            assert_eq!((inv.len(), inv[0].phase.as_str()), (1, "send"), "{id}: its send invocation committed");
+        }
+        assert_eq!(created_order(&store), [made[2].clone(), made[1].clone(), made[0].clone()]);
+        drop(runs);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Eight processes' worth of connections start a run at the same moment and the same second.
+    /// No thread panics before the second barrier, so a failure can never leave the others
+    /// waiting at it.
+    #[test]
+    fn concurrent_runs_get_distinct_ids() {
+        let (_cfg, dir) = lab("concurrent-ids");
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let done = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (dir, start, done) = (dir.clone(), start.clone(), done.clone());
+                std::thread::spawn(move || {
+                    let store = Store::open(&dir).map_err(|e| e.to_string());
+                    start.wait();
+                    let result = store.and_then(|store| store.with_write(|tx| allocate_run(tx, &dir, T, &one_item())).map_err(|e| format!("{e:#}")));
+                    // Every thread still holds its own lock while the others choose theirs
+                    done.wait();
+                    result.map(|(id, lock, _)| {
+                        drop(lock);
+                        id
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<Result<String, String>> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let mut made: Vec<String> = results.into_iter().map(|r| r.unwrap_or_else(|e| panic!("an allocation failed: {e}"))).collect();
+        made.sort();
+        let base = util::run_id(T);
+        let mut expected: Vec<String> = std::iter::once(base.clone()).chain((2..=8).map(|k| format!("{base}-{k}"))).collect();
+        expected.sort();
+        assert_eq!(made, expected, "eight distinct IDs: the base and -2 to -8");
+        assert_eq!(created_order(&Store::open(&dir).unwrap()).len(), 8, "eight runs");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// What the allocation hook saw: (run, its lock busy, the run visible to another connection).
+    type Allocations = Rc<RefCell<Vec<(String, bool, bool)>>>;
+
+    #[test]
+    fn a_run_is_locked_before_it_is_visible() {
+        let (cfg, dir) = lab("locked-first");
+        let net = FakeNet::new(&dir);
+        let (store, lib) = open(&cfg).unwrap();
+        let seen: Allocations = Rc::new(RefCell::new(Vec::new()));
+        let (d, s) = (dir.clone(), seen.clone());
+        ALLOCATED.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |run_id: &str| {
+                let busy = matches!(RunLock::acquire(&d, run_id), Err(runlock::LockError::Busy { .. }));
+                let other = rusqlite::Connection::open(d.join("indefessus.db")).unwrap();
+                let visible: bool = other.query_row("SELECT EXISTS (SELECT 1 FROM runs WHERE id = ?1)", rusqlite::params![run_id], |r| r.get(0)).unwrap();
+                s.borrow_mut().push((run_id.to_string(), busy, visible));
+            }))
+        });
+        let started = start_run(&cfg, &net, &store, &lib, &ids(&["leak-link-plain"]), false, false);
+        ALLOCATED.with(|hook| *hook.borrow_mut() = None);
+        let started = started.unwrap();
+        let run_id = started.run_id.clone();
+        assert_eq!(*seen.borrow(), [(run_id.clone(), true, false)], "before commit: locked, and not visible to another connection");
+        assert!(store.run(&run_id).unwrap().is_some(), "visible once committed");
+        assert!(matches!(RunLock::acquire(&dir, &run_id), Err(runlock::LockError::Busy { .. })), "still locked after start_run returns");
+        drop(started);
+        RunLock::acquire(&dir, &run_id).expect("free once the command drops it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_busy_lock_moves_to_the_next_id() {
+        let (_cfg, dir) = lab("busy-base");
+        let base = util::run_id(T);
+        // A lock on the base ID with no run behind it: a process outside this protocol
+        let held = RunLock::acquire(&dir, &base).unwrap();
+        let (id, lock, _) = allocate(&dir).unwrap();
+        assert_eq!(id, format!("{base}-2"));
+        let store = Store::open(&dir).unwrap();
+        assert!(store.run(&base).unwrap().is_none(), "nothing is written under the base ID");
+        assert!(store.items(&base).unwrap().is_empty());
+        drop((held, lock));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_allocation_leaves_nothing() {
+        let (_cfg, dir) = lab("failed-allocation");
+        let store = Store::open(&dir).unwrap();
+        // The send invocation, the last insert of the allocation, is refused
+        store.exec("CREATE TRIGGER refuse_send BEFORE INSERT ON run_invocations BEGIN SELECT RAISE(ABORT, 'refused'); END;").unwrap();
+        let err = allocate(&dir).unwrap_err();
+        assert!(format!("{err:#}").contains("refused"), "{err:#}");
+        let base = util::run_id(T);
+        assert!(created_order(&store).is_empty(), "no run");
+        assert!(store.items(&base).unwrap().is_empty(), "no items");
+        assert!(store.invocations(&base).unwrap().is_empty(), "no invocation");
+        RunLock::acquire(&dir, &base).expect("the base ID's lock was released");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// B is created after A, but the clock had been set back an hour in between: `check` and
+    /// `report` without `--run` work on B, the newest created.
+    #[test]
+    fn latest_run_is_the_newest_created() {
+        let (cfg, dir) = lab("newest");
+        let net = FakeNet::new(&dir);
+        cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, None, Codes::Classic).unwrap();
+        cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, None, Codes::Classic).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let runs = store.latest_runs("live", false, 10).unwrap();
+        let (b, a) = (runs[0].clone(), runs[1].clone());
+        store.exec(&format!("UPDATE runs SET started_at = {} WHERE id = '{}'", a.started_at - 3600.0, b.id)).unwrap();
+        assert_eq!(latest(&store), b.id);
+        cmd_check(&cfg, &net, None, None, Codes::Classic).unwrap();
+        assert_eq!(store.invocations(&b.id).unwrap().len(), 2, "the check worked on B");
+        assert_eq!(store.invocations(&a.id).unwrap().len(), 1, "A was not checked");
+        let mut out: Vec<u8> = Vec::new();
+        cmd_report(&cfg, None, false, true, Codes::Classic, &mut out).unwrap();
+        let record: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(record["run"]["id"], Value::from(b.id.as_str()), "the report is of B");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Three rounds usually start within one second. Each gets an ID of its own, with no waiting
+    /// between them.
+    #[test]
+    fn repeat_three_in_one_second() {
+        let (cfg, dir) = lab("repeat-three");
+        let mut net = FakeNet::new(&dir);
+        assert_eq!(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), Some(0), 3, None, Codes::Classic).unwrap(), 0);
+        let store = Store::open(&dir).unwrap();
+        let runs = store.latest_runs("live", false, 10).unwrap();
+        let distinct: std::collections::BTreeSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!((runs.len(), distinct.len()), (3, 3), "three rounds, three IDs: {runs:?}");
+        assert!(runs.iter().all(|r| r.finished_at.is_some()), "every round was checked");
+        // With --exit-codes the worst round decides: a trick that works is 3
+        net.visit_during_check = Some("leak-link-plain");
+        assert_eq!(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), Some(0), 3, None, Codes::Outcome).unwrap(), 3);
+        assert_eq!(created_order(&store).len(), 6);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1865,15 +2067,11 @@ mod tests {
         let mut net = FakeNet::new(&dir);
         assert_eq!(cmd_daily(&cfg, &net, Some(0), 1, None, Codes::Classic).unwrap(), 0, "the first day: a baseline");
         net.visit_during_check = Some("leak-link-plain");
-        next_run_id_free(&dir);
         assert_eq!(cmd_daily(&cfg, &net, Some(0), 1, None, Codes::Classic).unwrap(), 2, "worse, without the flag");
-        next_run_id_free(&dir);
         assert_eq!(cmd_daily(&cfg, &net, Some(0), 1, None, Codes::Outcome).unwrap(), 3, "at risk, with the flag");
         net.visit_during_check = None;
         net.collect_outcome = collection::Outcome::LoginFailed;
-        next_run_id_free(&dir);
         assert_eq!(cmd_daily(&cfg, &net, Some(0), 1, None, Codes::Classic).unwrap(), 1, "a trap mailbox failed, without the flag");
-        next_run_id_free(&dir);
         assert_eq!(cmd_daily(&cfg, &net, Some(0), 1, None, Codes::Outcome).unwrap(), 4, "a trap mailbox failed, with the flag");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2027,7 +2225,6 @@ mod tests {
         for (first_round_worked, expected) in [(false, 4), (true, 3)] {
             let (cfg, dir) = lab(&format!("carry-rounds-{first_round_worked}"));
             let mut net = FakeNet::new(&dir);
-            net.slow_checks = true;
             // One test and the control email per round: round 2's first message is refused
             net.refuse_at = Some(2);
             if first_round_worked {
@@ -2046,7 +2243,6 @@ mod tests {
         // Without the flag: an error, exit 1, as before
         let (cfg, dir) = lab("carry-rounds-classic");
         let mut net = FakeNet::new(&dir);
-        net.slow_checks = true;
         net.refuse_at = Some(2);
         assert!(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), Some(0), 3, None, Codes::Classic).is_err());
         let _ = std::fs::remove_dir_all(dir);
@@ -2060,7 +2256,6 @@ mod tests {
         let path = dir.join("plain.json");
         assert_eq!(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, Some(&path), Codes::Outcome).unwrap(), 4);
         assert!(!path.exists(), "no record after a failed send");
-        next_run_id_free(&dir);
         net.refuse_at = Some(net.attempts.get());
         assert!(cmd_run(&cfg, &net, &ids(&["leak-link-plain"]), None, 1, None, Codes::Classic).is_err(), "without the flag: exit 1");
         let _ = std::fs::remove_dir_all(dir);

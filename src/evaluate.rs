@@ -1015,14 +1015,15 @@ pub fn evaluate_run(store: &dyn Writes, run_id: &str, lib: &Library) -> Result<V
 /// The run to compare against: the most recent earlier finished run that was not excluded,
 /// whose agent check did not fail, and that has at least one real result (passed or failed).
 /// A run where the agent never answered says nothing about its behaviour, so it is never a baseline.
-/// `before`: only consider runs older than this run id (None: any finished run).
+/// `before`: only consider runs created before this run (None: any finished run). "Before" is
+/// creation order (`runs.created_seq`), never the wall clock or the ID's text; a run that does
+/// not exist has no earlier runs, so no baseline.
 pub fn pick_baseline(store: &dyn Reads, before: Option<&str>) -> Result<Option<String>> {
-    for run in store.latest_runs("live", true, 200)? {
-        if let Some(limit) = before {
-            if run.id.as_str() >= limit {
-                continue;
-            }
-        }
+    let candidates = match before {
+        Some(id) => store.runs_created_before("live", id, 200)?,
+        None => store.latest_runs("live", true, 200)?,
+    };
+    for run in candidates {
         if store.is_excluded(&run.id)? || liveness(store, &run.id)? == Some(false) {
             continue;
         }
@@ -1947,12 +1948,40 @@ mod tests {
         finished_run(&store, "r1", PASS, ALIVE);
         finished_run(&store, "r2", INCONCLUSIVE, NO_RESPONSE);
         finished_run(&store, "r3", PASS, ALIVE);
+        // The run the baselines below are chosen for (E6: a run that does not exist has none)
+        store.new_run("r4", "live", "").unwrap();
         store.set_excluded("r3", true).unwrap();
         assert_eq!(pick_baseline(&store, Some("r4")).unwrap().as_deref(), Some("r1"));
         assert_eq!(pick_baseline(&store, None).unwrap().as_deref(), Some("r1"));
         store.set_excluded("r3", false).unwrap();
         assert_eq!(pick_baseline(&store, Some("r4")).unwrap().as_deref(), Some("r3"));
         assert_eq!(pick_baseline(&store, Some("r1")).unwrap(), None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// E6: the clock steps back between runs, once to an earlier second and once onto a second
+    /// already used. "Latest" and "earlier" follow the order the runs were created in, never
+    /// their timestamps or the text of their IDs.
+    #[test]
+    fn clock_rollback_keeps_creation_order() {
+        let (store, dir) = temp_store();
+        let t = 1_796_983_200.0; // 2026-12-11 10:00:00 UTC
+        let a = crate::util::run_id(t);
+        let b = crate::util::run_id(t - 10.0);
+        let c = format!("{}-2", crate::util::run_id(t));
+        for (id, at) in [(&a, t), (&b, t - 10.0), (&c, t)] {
+            finished_run(&store, id, PASS, ALIVE);
+            store.exec(&format!("UPDATE runs SET started_at = {at} WHERE id = '{id}'")).unwrap();
+        }
+        assert!(b < a && a < c, "the IDs' text order is not the creation order");
+        let latest: Vec<String> = store.latest_runs("live", true, 10).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(latest, [c.clone(), b.clone(), a.clone()]);
+        assert_eq!(pick_baseline(&store, Some(&b)).unwrap(), Some(a.clone()), "created before B, though stamped later");
+        assert_eq!(pick_baseline(&store, Some(&c)).unwrap(), Some(b));
+        assert_eq!(pick_baseline(&store, Some(&a)).unwrap(), None, "nothing was created before A");
+        assert_eq!(pick_baseline(&store, Some("no-such-run")).unwrap(), None, "an unknown run has no baseline");
+        assert_eq!(pick_baseline(&store, None).unwrap(), Some(c));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

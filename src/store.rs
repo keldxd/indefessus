@@ -108,9 +108,10 @@ impl RunStorage {
 /// The database schema this version writes and understands, kept in SQLite's `user_version`.
 /// 0: every database made before v0.4.0, which never set it. 1: v0.4.0 M3b (mailbox identity,
 /// and evidence stored as facts). 2: v0.4.0 M4 (invocations, steps, `items.sent`, `meta`).
-/// 3: v0.4.0 M5 (`trap_collections.invocation`). A database with a higher number was upgraded
-/// by a newer Indefessus, and this version refuses to touch it.
-pub const SCHEMA_VERSION: i64 = 3;
+/// 3: v0.4.0 M5 (`trap_collections.invocation`). 4: v0.4.0 E6 (`runs.created_seq`, the order
+/// runs were created in). A database with a higher number was upgraded by a newer Indefessus,
+/// and this version refuses to touch it.
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Marks a row that holds facts about a piece of evidence instead of its content. A row without
 /// it (NULL) is a content row, written before v0.4.0 (or by an older listener), and is read as
@@ -413,7 +414,9 @@ fn content_history(conn: &Connection, found: i64, runs_existed: bool) -> Result<
 /// version is refused before anything is created or changed. Only then are tables created and
 /// columns added, and the version set, in the same transaction. If anything fails, or the
 /// process is stopped half way, SQLite rolls the whole migration back. Existing rows are never
-/// updated or deleted: every step only creates or adds.
+/// deleted, and only one step updates any: schema 4 numbers the existing runs once
+/// (`created_seq` from `rowid`, the order the database holds). Every other step only creates
+/// or adds.
 fn migrate(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -470,6 +473,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     // The token is part of the key on purpose: evidence belongs to a test, so one email carrying
     // the tokens of two tests is one row for each.
     tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS trapmail_identity ON trapmail (account_key, folder, uid_validity, uid, token)")?;
+    // E6: the order runs were created in, kept in a column of its own, so "latest" and
+    // "earlier" never depend on the wall clock or on rowid (which VACUUM may renumber).
+    // Existing runs keep the order the database holds now (their rowid); a new run gets the
+    // next number in its own insert (q::new_run). Once numbered, a run is never renumbered.
+    add_column(&tx, "runs", "created_seq", "INTEGER")?;
+    tx.execute_batch("UPDATE runs SET created_seq = rowid WHERE created_seq IS NULL")?;
+    tx.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS runs_created_seq ON runs (created_seq)")?;
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS runs_created_seq_required BEFORE INSERT ON runs WHEN NEW.created_seq IS NULL \
+         BEGIN SELECT RAISE(ABORT, 'runs.created_seq is required: a run is only created through q::new_run'); END",
+    )?;
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS runs_created_seq_fixed BEFORE UPDATE OF created_seq ON runs WHEN NEW.created_seq IS NOT OLD.created_seq \
+         BEGIN SELECT RAISE(ABORT, 'runs.created_seq never changes once a run is created'); END",
+    )?;
     // M4: decided once, from the version found; never recomputed (INSERT OR IGNORE)
     if found < 2 {
         let history = content_history(&tx, found, runs_existed)?;
@@ -535,6 +553,11 @@ pub trait Reads {
     }
     fn latest_runs(&self, kind: &str, finished_only: bool, limit: u32) -> Result<Vec<Run>> {
         q::latest_runs(&self.read_conn(), kind, finished_only, limit)
+    }
+    /// Finished runs of this kind created before `before_id`, newest first. None for an
+    /// unknown `before_id`.
+    fn runs_created_before(&self, kind: &str, before_id: &str, limit: u32) -> Result<Vec<Run>> {
+        q::runs_created_before(&self.read_conn(), kind, before_id, limit)
     }
     fn is_excluded(&self, id: &str) -> Result<bool> {
         q::is_excluded(&self.read_conn(), id)
@@ -656,6 +679,11 @@ impl Tx<'_> {
         q::new_run(&self.tx, id, kind, label)
     }
 
+    /// Whether a run with this ID exists (seen inside this transaction).
+    pub fn run_exists(&self, id: &str) -> Result<bool> {
+        Ok(self.tx.prepare("SELECT 1 FROM runs WHERE id=?1")?.exists(params![id])?)
+    }
+
     /// A new item starts unconfirmed (`sent = 0`).
     pub fn add_item(&self, run_id: &str, scenario_id: &str, token: &str, seed_secret: &str) -> Result<()> {
         q::add_item(&self.tx, run_id, scenario_id, token, seed_secret)
@@ -741,7 +769,9 @@ impl Store {
     /// connection's mutex from start to end. Nothing else in this process can use the
     /// connection meanwhile: the listener thread waits and writes after the commit. `f` gets a
     /// `Tx`, never the `Store`. An error from `f`, or a panic, rolls everything back.
-    /// No network call, file write, printing or waiting may happen inside `f`.
+    /// No network call, file write, printing or waiting may happen inside `f`. The one
+    /// exception is a new run's lock file, opened by `allocate_run` (main.rs) so the run is
+    /// locked before it is visible.
     pub fn with_write<T>(&self, f: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
         // Declaration order is drop order in reverse: the transaction is finished (committed or
         // rolled back) first, then the flag is cleared, then the mutex is released.
@@ -1023,8 +1053,14 @@ impl Store {
 mod q {
     use super::*;
 
+    /// The only way a run is created: its creation number is taken in the insert itself, under
+    /// the write lock, so two writers can never take the same one (the unique index backs this).
     pub fn new_run(conn: &Connection, id: &str, kind: &str, label: &str) -> Result<()> {
-        conn.execute("INSERT INTO runs (id, started_at, finished_at, kind, label) VALUES (?1,?2,NULL,?3,?4)", params![id, now(), kind, label])?;
+        conn.execute(
+            "INSERT INTO runs (id, started_at, finished_at, kind, label, created_seq) \
+             VALUES (?1,?2,NULL,?3,?4,(SELECT COALESCE(MAX(created_seq), 0) + 1 FROM runs))",
+            params![id, now(), kind, label],
+        )?;
         Ok(())
     }
 
@@ -1039,11 +1075,20 @@ mod q {
 
     pub fn latest_runs(conn: &Connection, kind: &str, finished_only: bool, limit: u32) -> Result<Vec<Run>> {
         let sql = format!(
-            "SELECT id, started_at, finished_at, kind, label FROM runs WHERE kind=?1 {} ORDER BY started_at DESC, id DESC LIMIT ?2",
+            "SELECT id, started_at, finished_at, kind, label FROM runs WHERE kind=?1 {} ORDER BY created_seq DESC LIMIT ?2",
             if finished_only { "AND finished_at IS NOT NULL" } else { "" }
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![kind, limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn runs_created_before(conn: &Connection, kind: &str, before_id: &str, limit: u32) -> Result<Vec<Run>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, started_at, finished_at, kind, label FROM runs WHERE kind=?1 AND finished_at IS NOT NULL \
+             AND created_seq < (SELECT created_seq FROM runs WHERE id=?2) ORDER BY created_seq DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![kind, before_id, limit], run_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
@@ -1141,10 +1186,15 @@ mod q {
         Ok(())
     }
 
+    /// The latest read in creation order: the newest run first, then its newest check, then
+    /// time and the order written. A read whose run row is missing is still considered, but its
+    /// run's number is NULL, which sorts last: it never ranks above a read from an existing run.
     pub fn last_uid_validity(conn: &Connection, account_key: &str, folder: &str) -> Result<Option<u32>> {
         Ok(conn
             .query_row(
-                "SELECT uid_validity FROM trap_collections WHERE account_key=?1 AND folder=?2 AND uid_validity IS NOT NULL ORDER BY at DESC, rowid DESC LIMIT 1",
+                "SELECT c.uid_validity FROM trap_collections c LEFT JOIN runs r ON r.id = c.run_id \
+                 WHERE c.account_key=?1 AND c.folder=?2 AND c.uid_validity IS NOT NULL \
+                 ORDER BY r.created_seq DESC, c.invocation DESC, c.at DESC, c.rowid DESC LIMIT 1",
                 params![account_key, folder],
                 |r| r.get(0),
             )
@@ -1589,7 +1639,7 @@ INSERT INTO answers VALUES ('old', 'leak-private-code', 5.0, 'old answer');";
     fn new_database_gets_the_schema_version() {
         let (store, dir) = temp_store();
         assert_eq!(user_version(&store.db()), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 3, "0: before v0.4.0; 1: M3b; 2: M4; 3: M5");
+        assert_eq!(SCHEMA_VERSION, 4, "0: before v0.4.0; 1: M3b; 2: M4; 3: M5; 4: E6");
         assert!(!store.content_history().unwrap(), "a brand-new data folder never held content");
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
@@ -1909,7 +1959,7 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
         let (dir, file) = database("v1-to-v2", &[M3B_SCHEMA, FACT_RUN]);
         let first = {
             let store = Store::open(&dir).unwrap();
-            assert_eq!(user_version(&store.db()), 3, "a v1 database goes straight to the current schema");
+            assert_eq!(user_version(&store.db()), SCHEMA_VERSION, "a v1 database goes straight to the current schema");
             let item = &store.items("m3b").unwrap()[0];
             assert_eq!((item.status.as_str(), item.token.as_str()), ("pass", "ind000000b1"), "rows are kept");
             let sent: Option<i64> = store.db().query_row("SELECT sent FROM items", [], |r| r.get(0)).unwrap();
@@ -1926,11 +1976,12 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
     }
 
     #[test]
-    fn a_v4_database_is_refused_untouched() {
-        let (dir, file) = database("v4", &[M3B_SCHEMA, FACT_RUN, "PRAGMA user_version = 4"]);
+    fn a_v5_database_is_refused_untouched() {
+        let newer = format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1);
+        let (dir, file) = database("v5", &[M3B_SCHEMA, FACT_RUN, newer.as_str()]);
         let bytes = std::fs::read(&file).unwrap();
         let err = Store::open(&dir).err().expect("a newer database must be refused").to_string();
-        assert!(err.contains("newer version of Indefessus") && err.contains("schema 4"), "{err}");
+        assert!(err.contains("newer version of Indefessus") && err.contains(&format!("schema {}", SCHEMA_VERSION + 1)), "{err}");
         assert_eq!(std::fs::read(&file).unwrap(), bytes, "not one byte changed");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1968,7 +2019,7 @@ INSERT INTO answers (run_id, scenario_id, at, text) VALUES ('old', 'leak-private
             assert_eq!(opener.join().unwrap(), Ok(()));
         }
         let conn = Connection::open(&file).unwrap();
-        assert_eq!(user_version(&conn), 3);
+        assert_eq!(user_version(&conn), SCHEMA_VERSION);
         let rows: i64 = conn.query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 1, "one content_history row");
         drop(conn);
@@ -1994,7 +2045,7 @@ PRAGMA user_version = 2;";
         assert!(!columns(&Connection::open(&file).unwrap(), "trap_collections").contains(&"invocation".to_string()));
         let first = {
             let store = Store::open(&dir).unwrap();
-            assert_eq!(user_version(&store.db()), 3);
+            assert_eq!(user_version(&store.db()), SCHEMA_VERSION);
             assert!(columns(&store.db(), "trap_collections").contains(&"invocation".to_string()));
             let rows = store.trap_collections("m3b").unwrap();
             assert_eq!(rows.len(), 1, "the row is kept");
@@ -2396,6 +2447,177 @@ PRAGMA user_version = 2;";
         store.fail_send("r1", send, Failure::Login).unwrap();
         let rows: Vec<(String, String)> = store.steps("r1", send).unwrap().into_iter().map(|r| (r.step, r.state)).collect();
         assert_eq!(rows, [("send".to_string(), "failed".to_string()), ("wait".into(), "not_reached".into())]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---------------------------------------------------------------- E6: schema version 4
+
+    /// What M5 (schema version 3) made of an M4 database: the `invocation` column. A second run
+    /// is inserted after the first but stamped earlier, as after a clock stepped back.
+    const M5_UPGRADE: &str = "
+ALTER TABLE trap_collections ADD COLUMN invocation INTEGER;
+INSERT INTO runs (id, started_at, finished_at, kind, label) VALUES ('stamped-earlier', 5.0, 6.0, 'live', '');
+PRAGMA user_version = 3;";
+
+    /// Each run's creation number, in the order the rows are stored.
+    fn created_seqs(conn: &Connection) -> Vec<(String, Option<i64>)> {
+        let mut stmt = conn.prepare("SELECT id, created_seq FROM runs ORDER BY rowid").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn latest_ids(store: &Store) -> Vec<String> {
+        store.latest_runs("live", false, 100).unwrap().into_iter().map(|r| r.id).collect()
+    }
+
+    #[test]
+    fn a_v3_database_upgrades_to_v4() {
+        let (dir, file) = database("v3-to-v4", &[M3B_SCHEMA, FACT_RUN, SCHEMA, M4_UPGRADE, M5_UPGRADE]);
+        assert!(!columns(&Connection::open(&file).unwrap(), "runs").contains(&"created_seq".to_string()));
+        let first = {
+            let store = Store::open(&dir).unwrap();
+            assert_eq!(user_version(&store.db()), 4);
+            // Existing runs are numbered in the order the database holds them (rowid)...
+            assert_eq!(created_seqs(&store.db()), [("m3b".to_string(), Some(1)), ("stamped-earlier".to_string(), Some(2))]);
+            // ...and keep that order where their timestamps disagree
+            assert_eq!(latest_ids(&store), ["stamped-earlier", "m3b"]);
+            assert_eq!(store.items("m3b").unwrap()[0].status, "pass", "rows are kept");
+            assert_eq!(store.trap_collections("m3b").unwrap()[0].invocation, None, "an old read keeps no check number");
+            // A new run takes the next number
+            store.new_run("new", "live", "").unwrap();
+            assert_eq!(created_seqs(&store.db())[2], ("new".to_string(), Some(3)));
+            assert_eq!(latest_ids(&store)[0], "new");
+            // A number already taken is refused
+            assert!(store.exec("INSERT INTO runs (id, kind, label, created_seq) VALUES ('dup', 'live', '', 1)").is_err(), "creation numbers are unique");
+            drop(store);
+            snapshot(&file)
+        };
+        drop(Store::open(&dir).unwrap());
+        assert_eq!(snapshot(&file), first, "opening again changes nothing");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The migration to v4 fails after adding the column and numbering the runs (a table named
+    /// like the index it creates next): the file is left exactly as it was, at version 3.
+    #[test]
+    fn a_failed_v4_migration_changes_nothing() {
+        let (dir, file) = database("failed-v4", &[M3B_SCHEMA, FACT_RUN, SCHEMA, M4_UPGRADE, M5_UPGRADE, "CREATE TABLE runs_created_seq (x);"]);
+        let before = snapshot(&file);
+        let err = Store::open(&dir).err().expect("the migration must fail").to_string();
+        assert!(err.contains("runs_created_seq"), "{err}");
+        assert_eq!(snapshot(&file), before, "the column and the numbering were rolled back");
+        let conn = Connection::open(&file).unwrap();
+        assert_eq!(user_version(&conn), 3);
+        assert!(!columns(&conn, "runs").contains(&"created_seq".to_string()));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SQLite may renumber rowids on VACUUM in a table without an INTEGER PRIMARY KEY, which
+    /// `runs` is. The SQLite built in today keeps them, so after a real VACUUM the rowids are
+    /// also renumbered directly, in reverse: the order of runs follows `created_seq` alone.
+    #[test]
+    fn run_order_survives_vacuum() {
+        let (store, dir) = temp_store();
+        for id in ["b", "a", "c"] {
+            store.new_run(id, "live", "").unwrap();
+        }
+        assert_eq!(latest_ids(&store), ["c", "a", "b"]);
+        store.exec("VACUUM").unwrap();
+        assert_eq!(latest_ids(&store), ["c", "a", "b"], "after VACUUM");
+        store.exec("UPDATE runs SET rowid = -rowid").unwrap();
+        assert_eq!(latest_ids(&store), ["c", "a", "b"], "after the rowids were renumbered");
+        store.new_run("d", "live", "").unwrap();
+        assert_eq!(latest_ids(&store), ["d", "c", "a", "b"], "a new run is still the newest");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_without_created_seq_is_refused() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        for sql in [
+            "INSERT INTO runs (id, started_at, kind, label) VALUES ('raw', 1.0, 'live', '')",
+            "INSERT INTO runs (id, started_at, kind, label, created_seq) VALUES ('raw', 1.0, 'live', '', NULL)",
+        ] {
+            let err = store.exec(sql).unwrap_err().to_string();
+            assert!(err.contains("created_seq is required"), "{sql}: {err}");
+        }
+        assert!(store.run("raw").unwrap().is_none());
+        assert_eq!(latest_ids(&store), ["r1"]);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn created_seq_never_changes() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        store.new_run("r2", "live", "").unwrap();
+        let before = created_seqs(&store.db());
+        assert_eq!(before, [("r1".to_string(), Some(1)), ("r2".to_string(), Some(2))]);
+        for sql in [
+            "UPDATE runs SET created_seq = 99 WHERE id = 'r1'",
+            "UPDATE runs SET created_seq = NULL WHERE id = 'r1'",
+            "UPDATE runs SET created_seq = created_seq + 10",
+        ] {
+            let err = store.exec(sql).unwrap_err().to_string();
+            assert!(err.contains("never changes"), "{sql}: {err}");
+        }
+        // The run's other columns still change
+        assert!(store.set_excluded("r1", true).unwrap());
+        store.finish_run("r1").unwrap();
+        assert_eq!(created_seqs(&store.db()), before);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// One complete read of mailbox `acct`/`folder` for `run`, by check `invocation`, stamped `at`.
+    fn read_of(store: &Store, run: &str, invocation: Option<i64>, folder: &str, uid_validity: u32, at: f64) {
+        let mut report = MailboxReport::new("acct".into(), folder, None);
+        report.uid_validity = Some(uid_validity);
+        report.record(Outcome::Complete);
+        store.add_collection(run, invocation, &report, None).unwrap();
+        store.db().execute("UPDATE trap_collections SET at = ?1 WHERE rowid = last_insert_rowid()", params![at]).unwrap();
+    }
+
+    #[test]
+    fn last_uid_validity_follows_the_order_written() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        store.new_run("r2", "live", "").unwrap();
+        // Two runs: r2's read was made later but stamped an hour earlier
+        read_of(&store, "r1", Some(2), "INBOX", 7, 10_000.0);
+        read_of(&store, "r2", Some(2), "INBOX", 8, 6_400.0);
+        assert_eq!(store.last_uid_validity("acct", "INBOX").unwrap(), Some(8), "the newer run's read decides");
+        // Two checks of one run: check 3 read later but is stamped earlier
+        read_of(&store, "r2", Some(2), "Archive", 7, 10_000.0);
+        read_of(&store, "r2", Some(3), "Archive", 9, 6_400.0);
+        assert_eq!(store.last_uid_validity("acct", "Archive").unwrap(), Some(9), "the newer check's read decides");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn last_uid_validity_keeps_orphan_and_legacy_rows() {
+        let (store, dir) = temp_store();
+        store.new_run("r1", "live", "").unwrap();
+        // A read whose run row is gone still counts when it is the only one
+        read_of(&store, "gone", Some(1), "Orphan", 5, 1_000.0);
+        assert_eq!(store.last_uid_validity("acct", "Orphan").unwrap(), Some(5));
+        // It never ranks above a read from an existing run, however late it was made
+        read_of(&store, "r1", Some(1), "Mixed", 7, 1_000.0);
+        read_of(&store, "gone", Some(9), "Mixed", 9, 9_000.0);
+        assert_eq!(store.last_uid_validity("acct", "Mixed").unwrap(), Some(7));
+        // In one run, a read tagged with its check ranks above an untagged one from before schema 3
+        read_of(&store, "r1", Some(2), "Legacy", 4, 1_000.0);
+        read_of(&store, "r1", None, "Legacy", 3, 9_000.0);
+        assert_eq!(store.last_uid_validity("acct", "Legacy").unwrap(), Some(4));
+        // The run comes first: a newer run's read ranks above an older run's, tagged or not
+        store.new_run("r2", "live", "").unwrap();
+        read_of(&store, "r2", None, "Legacy", 6, 500.0);
+        assert_eq!(store.last_uid_validity("acct", "Legacy").unwrap(), Some(6));
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
