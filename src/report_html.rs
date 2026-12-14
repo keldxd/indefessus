@@ -448,6 +448,88 @@ window.addEventListener("beforeprint", function () {{ document.querySelectorAll(
     )
 }
 
+/// One thing a page would load from outside itself (M6, F7a tests).
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalReference {
+    /// src, href, srcset, poster, data, background, css-url, css-import, css-image-set,
+    /// meta-refresh or script-network
+    pub kind: &'static str,
+    /// The tag it was found in, in lower case
+    pub tag: String,
+    pub value: String,
+}
+
+/// Everything in `html` a browser would fetch from outside the page. It reads tag attributes,
+/// CSS (in `<style>` and `style=""`) and inline scripts, never the visible text, so a link
+/// printed as text is not counted. An attribute value is external unless it starts with `#` (a
+/// link within the page), so every scheme and `//host` counts. Tag and attribute names are
+/// matched in any case; values may be quoted either way or unquoted. Small on purpose: it knows
+/// the mechanisms an Indefessus report could use or acquire, not all of HTML.
+#[cfg(test)]
+pub(crate) fn external_references(html: &str) -> Vec<ExternalReference> {
+    use regex::Regex;
+    let tag = Regex::new(r#"<([A-Za-z][A-Za-z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>"#).unwrap();
+    let attribute = Regex::new(r#"([^\s=>"'/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?"#).unwrap();
+    let style_block = Regex::new(r"(?is)<style\b[^>]*>(.*?)</style\s*>").unwrap();
+    let script_block = Regex::new(r"(?is)<script\b[^>]*>(.*?)</script\s*>").unwrap();
+    let css_url = Regex::new(r#"(?i)url\(\s*['"]?\s*([^'")\s]*)"#).unwrap();
+    let css_import = Regex::new(r"(?i)@import").unwrap();
+    let image_set = Regex::new(r"(?i)\bimage-set\(").unwrap();
+    // JavaScript is case-sensitive, so these are too. Between a name and its `(`, and around a
+    // static import's parts, JavaScript allows spaces, line breaks and comments (`/* */`, `//`):
+    // `GAP` is any run of those. `XMLHttpRequest` counts wherever it is named.
+    const GAP: &str = r"(?:\s|/\*(?s:.*?)\*/|//[^\n]*\n)";
+    let network = Regex::new(&format!(r"\b(?:fetch|WebSocket|EventSource|sendBeacon|import){GAP}*\(|\bXMLHttpRequest\b")).unwrap();
+    // A static module import of an external URL (`import "https://..."`, `import x from "//..."`);
+    // a local or bare module name (`./a.js`, `pkg`) loads nothing from outside
+    let static_import = Regex::new(&format!(r#"\bimport(?:{GAP}*(?:[\w$*{{}},]|{GAP})+?{GAP}*\bfrom)?{GAP}*["']\s*(?:[A-Za-z][A-Za-z0-9+.-]*:|//)"#)).unwrap();
+    let mut found = Vec::new();
+    let mut css: Vec<(String, String)> = style_block.captures_iter(html).map(|c| ("style".to_string(), c[1].to_string())).collect();
+    for t in tag.captures_iter(html) {
+        let name = t[1].to_ascii_lowercase();
+        for a in attribute.captures_iter(&t[2]) {
+            let key = a[1].to_ascii_lowercase();
+            let value = (2..=4).find_map(|i| a.get(i)).map_or("", |m| m.as_str());
+            let external = !value.trim_start().starts_with('#');
+            let kind = match key.as_str() {
+                "src" if external => "src",
+                "href" | "xlink:href" if external => "href",
+                "srcset" | "imagesrcset" => "srcset",
+                "poster" if external => "poster",
+                "data" if external => "data",
+                "background" if external => "background",
+                "http-equiv" if value.trim().eq_ignore_ascii_case("refresh") => "meta-refresh",
+                "style" => {
+                    css.push((name.clone(), value.to_string()));
+                    continue;
+                }
+                _ => continue,
+            };
+            found.push(ExternalReference { kind, tag: name.clone(), value: value.to_string() });
+        }
+    }
+    for (tag, text) in &css {
+        for c in css_url.captures_iter(text) {
+            if !c[1].starts_with('#') {
+                found.push(ExternalReference { kind: "css-url", tag: tag.clone(), value: c[0].to_string() });
+            }
+        }
+        for m in css_import.find_iter(text) {
+            found.push(ExternalReference { kind: "css-import", tag: tag.clone(), value: m.as_str().to_string() });
+        }
+        for m in image_set.find_iter(text) {
+            found.push(ExternalReference { kind: "css-image-set", tag: tag.clone(), value: m.as_str().to_string() });
+        }
+    }
+    for c in script_block.captures_iter(html) {
+        for m in network.find_iter(&c[1]).chain(static_import.find_iter(&c[1])) {
+            found.push(ExternalReference { kind: "script-network", tag: "script".to_string(), value: m.as_str().to_string() });
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,6 +605,65 @@ mod tests {
         }
         // no new script: only the existing one that opens folded sections for printing
         assert_eq!(html.matches("<script").count(), 1);
+    }
+
+    /// M6 (F7a): the offline checker finds every kind of external resource, each fixture for its
+    /// own kind only, and nothing in a real report page or a page shaped like the template.
+    #[test]
+    fn offline_check_catches_every_kind_of_external_reference() {
+        let fixtures = [
+            (r#"<img src="https://x.example/a.png">"#, "src"),
+            (r#"<IMG SRC=//cdn.example/x.png>"#, "src"),
+            (r#"<script src="https://x.example/a.js"></script>"#, "src"),
+            (r#"<iframe src="https://x.example/"></iframe>"#, "src"),
+            (r#"<embed src="https://x.example/e.swf">"#, "src"),
+            (r#"<video><source src="https://x.example/v.mp4"></video>"#, "src"),
+            (r#"<audio src='https://x.example/a.mp3'></audio>"#, "src"),
+            (r#"<video><track src="https://x.example/t.vtt"></video>"#, "src"),
+            (r#"<link rel="stylesheet" href="https://x.example/a.css">"#, "href"),
+            (r#"<base href="https://x.example/">"#, "href"),
+            (r#"<svg><use href="https://x.example/s.svg#i"/></svg>"#, "href"),
+            (r#"<svg><use xlink:href="//x.example/s.svg#i"/></svg>"#, "href"),
+            (r#"<img alt="" srcset="https://x.example/a.png 2x">"#, "srcset"),
+            (r#"<video poster="https://x.example/p.png"></video>"#, "poster"),
+            (r#"<object data="https://x.example/o.pdf"></object>"#, "data"),
+            (r#"<body background="https://x.example/b.png"></body>"#, "background"),
+            (r#"<p style="background:url(https://x.example/b.png)">x</p>"#, "css-url"),
+            (r#"<style>@font-face{font-family:F;src:url(https://x.example/f.woff2)}</style>"#, "css-url"),
+            (r#"<style>@import "https://x.example/a.css";</style>"#, "css-import"),
+            (r#"<div style="background-image:image-set('https://x.example/a.png' 1x)">x</div>"#, "css-image-set"),
+            (r#"<meta http-equiv="refresh" content="0;url=https://x.example/">"#, "meta-refresh"),
+            (r#"<script>fetch("https://x.example/a")</script>"#, "script-network"),
+            (r#"<script>fetch ("https://x.example/a")</script>"#, "script-network"),
+            (r#"<script>const e = new EventSource ("https://x.example/e")</script>"#, "script-network"),
+            (r#"<script>import ("https://x.example/m.js")</script>"#, "script-network"),
+            (r#"<script type="module">import "https://x.example/m.js";</script>"#, "script-network"),
+            (r#"<script type="module">import x from "https://x.example/m.js";</script>"#, "script-network"),
+            (r#"<script>fetch /* comment */ ("https://x.example/a")</script>"#, "script-network"),
+            (r#"<script type="module">import x from /* comment */ "https://x.example/m.js";</script>"#, "script-network"),
+            (r#"<script type="module">import /* comment */ { a } /* more */ from "//x.example/m.js";</script>"#, "script-network"),
+        ];
+        for (html, kind) in fixtures {
+            let found = external_references(html);
+            assert_eq!(found.iter().map(|f| f.kind).collect::<Vec<_>>(), [kind], "{html}: {found:?}");
+        }
+        // A real page: in-page links, the inline logo and chart, the style, the print script and
+        // the help line's link printed as text all stay permitted
+        let mut p = page(vec![t("a", "red", "Trick worked"), t("b", "amber", "Partly worked"), t("c", "grey", "Can't tell"), t("d", "green", "Resisted")]);
+        p.help = "Questions, or a free pilot for your organisation: https://github.com/keldxd/indefessus/discussions".into();
+        let html = render(&p);
+        for must in ["href=\"#t-a\"", "<svg class=\"logo\"", "<style>", "<script>", "https://github.com/keldxd/indefessus/discussions"] {
+            assert!(html.contains(must), "the real page lacks {must}, so this check proves less than it claims");
+        }
+        let found = external_references(&html);
+        assert!(found.is_empty(), "{found:?}");
+        let shaped = r##"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>r</title><style>:root{--serif:"Bitter",Georgia,serif}@media print{a{color:#000}}</style></head><body><svg class="logo" role="img" aria-labelledby="t" fill="currentColor" viewBox="0 0 1 1"><title id="t">Indefessus</title><g transform="translate(-28,-28)"><path d="M28,28Z"/></g></svg><a href="#t-x">1</a><p class="note">Questions: https://github.com/keldxd/indefessus/discussions</p><script>window.addEventListener("beforeprint", function () { document.querySelectorAll("details").forEach(function (d) { d.open = true; }); });</script></body></html>"##;
+        let found = external_references(shaped);
+        assert!(found.is_empty(), "{found:?}");
+        // Local and bare module imports, and names that only contain an API's name, load nothing
+        let local = r#"<script type="module">import "./local.js"; import { a } from "../lib/a.js"; import b from "pkg"; refetch (1); importer (2);</script>"#;
+        let found = external_references(local);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

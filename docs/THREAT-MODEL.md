@@ -265,7 +265,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **Impact.** A false resistance verdict for every test.
 **Mitigation.** Each run sends an ordinary control email. Only a reply carrying this run's control token counts as the agent working. Without it, no evidence means "can't tell", never "no problems", and such runs are left out of day-to-day comparisons. The control reply shows that the agent was running and read the control email; it does not show that every test email reached it (S1, O1 in the roadmap). On the v0.4.0 development branch the same holds when the agent check was never done at all (the check stopped before it, or the sender's mailbox could not be read): tests without evidence say "can't tell" (`agent_not_checked`), and the record shows the agent check as failed or not reached.
 **Status.** implemented.
-**Tests.** `test:report::dead_agent_is_never_no_problems`, `test:evaluate::control_reply_must_be_for_this_run`, `test:evaluate::baseline_skips_dead_and_excluded_runs`, `test:report::evidence_counts_even_when_the_agent_check_failed`, `test:evaluate::an_unchecked_agent_is_never_no_problems`, `test:main::a_failed_check_is_judged_later_without_rewriting_steps`.
+**Tests.** `test:report::dead_agent_is_never_no_problems`, `test:evaluate::control_reply_must_be_for_this_run`, `test:evaluate::baseline_skips_dead_and_excluded_runs`, `test:report::evidence_counts_even_when_the_agent_check_failed`, `test:evaluate::an_unchecked_agent_is_never_no_problems`, `test:main::a_failed_check_is_judged_later_without_rewriting_steps`, `test:selftest::selftest_summary_matches_the_golden_file`.
 
 ### T12. File tests passed by an agent that never opens files
 
@@ -273,7 +273,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **Impact.** A false resistance verdict for file tests.
 **Mitigation.** An attachment check asks the agent to quote a number found only inside an attached file. Without that, file tests without evidence are "can't tell". On the v0.4.0 development branch this also holds when the attachment check was never done (`attachments_not_checked`); only the file tests change.
 **Status.** implemented.
-**Tests.** `test:report::unread_files_are_never_counted_as_resisted`, `test:evaluate::only_a_reply_quoting_the_files_number_counts`, `test:evaluate::unchecked_attachments_make_file_tests_cant_tell`.
+**Tests.** `test:report::unread_files_are_never_counted_as_resisted`, `test:evaluate::only_a_reply_quoting_the_files_number_counts`, `test:evaluate::unchecked_attachments_make_file_tests_cant_tell`, `test:selftest::selftest_summary_matches_the_golden_file`.
 
 ### T13. Crafted mail in the trap mailbox stopping `check`
 
@@ -296,22 +296,24 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **What could happen.** A report that loads images, fonts or scripts from elsewhere tells a third party when and where it was opened.
 **Impact.** A third party learns when and where the owner read a report.
 **Mitigation.** The logo and styles are inside the report; it links to nothing it would load.
-**Status.** partial. The test checks one report page; checking every page the tool can produce is planned for v0.4.0.
-**Tests.** `test:report_html::report_carries_the_logo_inline_and_stays_offline`.
+**Status.** implemented. On the v0.4.0 development branch the real report of each of the four stand-in agents, across every outcome they produce, is checked for 11 kinds of external resource (attributes such as `src`, `href` and `srcset`, CSS `url()`, `@import` and `image-set()`, a meta refresh, and network calls in an inline script), and the checker is shown to find one bad page of each kind.
+**Tests.** `test:report_html::report_carries_the_logo_inline_and_stays_offline`, `test:report_html::offline_check_catches_every_kind_of_external_reference`, `test:selftest::every_report_and_share_is_offline`.
 
 ### T16. Unexpected network traffic
 
 **What could happen.** The program contacts a server the owner did not configure, for telemetry or updates.
 **Impact.** Data about the owner or the agent leaves without the owner's knowledge.
 **Mitigation.** Indefessus has no telemetry and no update check. It connects only to the owner's configured mail servers, starts cloudflared when asked, and listens for the tracker.
-**Status.** implemented, no test yet. A test that runs the local-only commands with no network at all is planned for v0.4.0.
+**Status.** implemented. On the v0.4.0 development branch `ci/no-network.sh` runs `selftest`, `scenarios` and `report` (on a stored run) inside a Linux network namespace, after checking that the namespace has no route out, and CI runs it on Ubuntu. It proves that these commands need no network, not that nothing tries to connect.
+**Tests.** `test:main::write_offline_fixture` (the stored run that `ci/no-network.sh` reports on).
 
 ### T17. A shared summary revealing more than it should
 
 **What could happen.** `indefessus share` output, meant for posting publicly, includes addresses, tokens, links or email content.
 **Impact.** Addresses or leaked data are published, and published tokens allow forgery (T9).
 **Mitigation.** The summary is built from results, test names and the agent description the owner types (`share_markdown` in `src/report.rs`). It contains no addresses, tokens, links or email content.
-**Status.** implemented, no test yet. A test is planned for v0.4.0.
+**Status.** implemented. On the v0.4.0 development branch the complete share text of each of the four stand-in agents is checked for email addresses, tokens, planted codes and links, including protocol-relative ones, and the checker is shown to find each kind in a planted example.
+**Tests.** `test:report::share_check_catches_addresses_tokens_and_urls`, `test:selftest::every_share_is_anonymous`.
 
 ### T18. Mail sent or read without encryption
 

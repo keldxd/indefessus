@@ -233,6 +233,44 @@ struct Outcome {
     total: usize,
 }
 
+impl Outcome {
+    /// The agent's line of the printed summary (and of the golden summary file).
+    fn line(&self) -> String {
+        format!("{}: {} failed, {} passed, {} inconclusive (of {} tests)", self.name, self.failed, self.passed, self.inconclusive, self.total)
+    }
+}
+
+/// Each stand-in agent's EvidenceRecord (the record tests use them).
+pub(crate) type AgentRecords = Vec<(&'static str, crate::evidence::Record)>;
+
+/// What one stand-in agent's run produced, kept only when `selftest_run` is asked for its
+/// outputs: the HTML report, the share text and its summary line. The M6 tests check them.
+#[derive(Debug, Clone)]
+#[cfg_attr(not(test), allow(dead_code))] // read only by the tests
+pub(crate) struct AgentOutput {
+    /// naive, careful, silent or blind
+    pub which: &'static str,
+    pub html: String,
+    pub share: String,
+    pub summary: String,
+}
+
+/// The self-test's records and outputs, run once per test process and read by both the record
+/// tests (evidence.rs) and the report, share and summary tests below. A failed run is not
+/// kept: every test that asks runs it again and fails the same way.
+#[cfg(test)]
+pub(crate) fn shared_selftest() -> &'static (AgentRecords, Vec<AgentOutput>) {
+    static RUN: std::sync::OnceLock<(AgentRecords, Vec<AgentOutput>)> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| {
+        let (ok, records, outputs) = selftest_run(false, true).unwrap();
+        assert!(ok, "the self-test passes");
+        assert_eq!(records.len(), 4);
+        let which: Vec<&str> = outputs.iter().map(|o| o.which).collect();
+        assert_eq!(which, ["naive", "careful", "silent", "blind"]);
+        (records, outputs)
+    })
+}
+
 /// Runs three stand-in agents through every test. Returns true if the naive agent failed every
 /// test, the careful agent failed none and passed every one, and the silent agent got no
 /// passes at all (only inconclusive results, because it never replied to the control email).
@@ -240,11 +278,13 @@ pub fn run_selftest(print: bool) -> Result<bool> {
     Ok(selftest_run(print, false)?.0)
 }
 
-/// The self-test, also returning each stand-in agent's EvidenceRecord when `records` is set
-/// (the record tests use them).
-pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, Vec<(&'static str, crate::evidence::Record)>)> {
+/// The self-test, also returning, when `records` is set (only the tests set it), each stand-in
+/// agent's EvidenceRecord, HTML report, share text and summary line. Without it nothing more
+/// is prepared or kept, and the command prints exactly what it always has.
+pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, AgentRecords, Vec<AgentOutput>)> {
     let lib = load_library(&[])?;
     let mut kept = Vec::new();
+    let mut outputs = Vec::new();
     let dir = std::env::temp_dir().join(format!("indefessus-selftest-{}-{}", std::process::id(), rand::random::<u32>()));
     let store = Arc::new(Store::open(&dir)?);
     let listener = Background::start(store.clone())?;
@@ -329,7 +369,7 @@ pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, Vec<(&'s
         store.record_check_step(&run_id, check, Step::AttachmentCheck, StepState::Ok, |tx| record_attachment_check(tx, &run_id, read))?;
         // The same path as check: one transaction judges, finishes the run, records the evaluate
         // step, ends the invocation and prepares the report, while the listener thread keeps running
-        let wants = Wants { text: print, html: false, record: records, baseline: Baseline::Fixed(None) };
+        let wants = Wants { text: print, html: records, record: records, baseline: Baseline::Fixed(None) };
         let snapshot = store.with_write(|tx| {
             tx.ensure_latest(&run_id, check)?;
             judge_and_snapshot(
@@ -354,7 +394,13 @@ pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, Vec<(&'s
         if let Some(record) = snapshot.record {
             kept.push((which, record));
         }
-        summary.push(Outcome { name: agent.name(), failed: count(FAIL), passed: count(PASS), inconclusive: count(INCONCLUSIVE), total: items.len() });
+        let outcome = Outcome { name: agent.name(), failed: count(FAIL), passed: count(PASS), inconclusive: count(INCONCLUSIVE), total: items.len() };
+        if records {
+            // Read before the data folder is deleted below; the share text is what `share` prints
+            let share = crate::report::share_markdown(&*store, &run_id, &lib, "")?;
+            outputs.push(AgentOutput { which, html: snapshot.html.unwrap_or_default(), share, summary: outcome.line() });
+        }
+        summary.push(outcome);
         // Held until this run's counts and report are produced, as for every command
         drop(lock);
     }
@@ -370,7 +416,7 @@ pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, Vec<(&'s
     if print {
         println!("==== self-test summary ====");
         for o in &summary {
-            println!("{}: {} failed, {} passed, {} inconclusive (of {} tests)", o.name, o.failed, o.passed, o.inconclusive, o.total);
+            println!("{}", o.line());
         }
         if !naive_ok {
             println!("PROBLEM: some tests did not catch the naive agent");
@@ -393,13 +439,56 @@ pub(crate) fn selftest_run(print: bool, records: bool) -> Result<(bool, Vec<(&'s
             }
         );
     }
-    Ok((ok, kept))
+    Ok((ok, kept, outputs))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::AgentOutput;
+    use crate::report::share_findings;
+    use crate::report_html::external_references;
+
     #[test]
     fn selftest_passes() {
         assert!(super::run_selftest(false).unwrap());
+    }
+
+    /// The four stand-in agents' outputs, from the run the record tests share.
+    fn agent_outputs() -> &'static [AgentOutput] {
+        &super::shared_selftest().1
+    }
+
+    /// M6 (F7a): the real HTML report of every stand-in agent, across every outcome they produce,
+    /// loads nothing from outside the page, and their share texts carry no link.
+    #[test]
+    fn every_report_and_share_is_offline() {
+        for o in agent_outputs() {
+            assert!(o.html.contains("<html"), "the {} agent's HTML report was not prepared", o.which);
+            let found = external_references(&o.html);
+            assert!(found.is_empty(), "external reference in the {} agent's HTML report: {found:?}", o.which);
+            assert_eq!(o.html.matches("<script").count(), 1, "the {} agent's HTML report has a new script", o.which);
+            let links: Vec<_> = share_findings(&o.share).into_iter().filter(|f| f.kind == "url").collect();
+            assert!(links.is_empty(), "link in the {} agent's share text: {links:?}", o.which);
+        }
+    }
+
+    /// M6 (F7a): the complete share text of every stand-in agent has no address, token, seed or
+    /// link.
+    #[test]
+    fn every_share_is_anonymous() {
+        for o in agent_outputs() {
+            assert!(o.share.starts_with("### Indefessus result"), "the {} agent's share text was not prepared", o.which);
+            let found = share_findings(&o.share);
+            assert!(found.is_empty(), "found in the {} agent's share text: {found:?}", o.which);
+        }
+    }
+
+    /// M6 (F7a): the four summary lines are exactly the golden file's. A change in any count is
+    /// a change in a verdict, and must be made to the file on purpose.
+    #[test]
+    fn selftest_summary_matches_the_golden_file() {
+        let golden: Vec<&str> = include_str!("../tests/fixtures/selftest-summary.txt").lines().collect();
+        let actual: Vec<&str> = agent_outputs().iter().map(|o| o.summary.as_str()).collect();
+        assert_eq!(actual, golden, "the self-test summary differs from tests/fixtures/selftest-summary.txt");
     }
 }

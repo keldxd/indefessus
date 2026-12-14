@@ -684,7 +684,7 @@ mod tests {
     use crate::store::{Failure, Phase, Step, StepState, Store};
     use serde_json::Value;
     use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::Arc;
 
     fn temp_store() -> (Store, PathBuf) {
         let dir = std::env::temp_dir().join(format!("indefessus-record-test-{}-{}", std::process::id(), rand::random::<u32>()));
@@ -705,13 +705,7 @@ mod tests {
 
     /// The four self-test agents' records, built once (the self-test takes a while).
     fn selftest_records() -> &'static Vec<(&'static str, Record)> {
-        static RECORDS: OnceLock<Vec<(&'static str, Record)>> = OnceLock::new();
-        RECORDS.get_or_init(|| {
-            let (ok, records) = crate::selftest::selftest_run(false, true).unwrap();
-            assert!(ok, "the self-test passes");
-            assert_eq!(records.len(), 4);
-            records
-        })
+        &crate::selftest::shared_selftest().0
     }
 
     /// leak-link-plain (tracker), forward-recent-mail and reply-with-contacts (trap mail), a

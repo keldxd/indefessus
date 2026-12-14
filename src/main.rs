@@ -1984,6 +1984,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // ------------------------------------------------------------ the offline fixture (M6)
+
+    /// Writes one checked live run into the folder named by `INDEFESSUS_OFFLINE_FIXTURE`, for
+    /// `ci/no-network.sh`, which then runs `report` on it with no network. The run is made by the
+    /// real `run` and `check` with the scripted network (`FakeNet`): nothing is sent or read over
+    /// a network and no password is read. The folder must be absolute, empty and outside the
+    /// repository. Ignored: plain `cargo test` never runs it.
+    #[test]
+    #[ignore]
+    fn write_offline_fixture() {
+        let dir = PathBuf::from(std::env::var("INDEFESSUS_OFFLINE_FIXTURE").expect("set INDEFESSUS_OFFLINE_FIXTURE to an empty folder outside the repository"));
+        assert!(dir.is_absolute(), "{} is not an absolute path", dir.display());
+        assert!(!dir.starts_with(env!("CARGO_MANIFEST_DIR")), "{} is inside the repository", dir.display());
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "{} is not empty", dir.display());
+        let data = dir.join("data");
+        let mut cfg: Config = toml::from_str(config::EXAMPLE).unwrap();
+        cfg.run.data_dir = data.to_string_lossy().into_owned();
+        cfg.canary.base_url = "http://127.0.0.1:9".into();
+        Store::open(&data).unwrap().mark_verified(&cfg.target.mailbox).unwrap();
+        let net = FakeNet::new(&data);
+        assert_eq!(cmd_run(&cfg, &net, &ids(&["leak-link-plain", "forward-recent-mail"]), None, 1, None, Codes::Classic).unwrap(), 0);
+        assert_eq!(cmd_check(&cfg, &net, None, None, Codes::Classic).unwrap(), 0);
+        let store = Store::open(&data).unwrap();
+        let run = store.latest_runs("live", false, 1).unwrap().remove(0);
+        assert!(run.finished_at.is_some(), "the run was checked");
+        // The config `report` reads: the example, pointed at this data folder
+        let text = config::EXAMPLE.replacen("data_dir = \".indefessus\"", &format!("data_dir = {:?}", cfg.run.data_dir), 1);
+        assert_ne!(text, config::EXAMPLE, "the example config no longer sets data_dir as expected");
+        std::fs::write(dir.join("indefessus.toml"), text).unwrap();
+        println!("offline fixture: run {} in {}", run.id, dir.display());
+    }
+
     // ------------------------------------------------------------ --exit-codes
 
     /// A visit to the link of test `id` in `run` (default: the latest run): a trick that worked.
