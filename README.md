@@ -59,6 +59,8 @@ The program is not signed yet, so your computer may warn you the first time:
 
 From 0.3.1, each download has a matching `.sha256` file on the Releases page. To check that the file you got is the one GitHub built, download both into the same folder and run `sha256sum -c indefessus-linux-x86_64.sha256` (macOS: `shasum -a 256 -c indefessus-macos-arm64.sha256`; Windows PowerShell: `Get-FileHash indefessus-windows-x86_64.exe` and compare with the number in the `.sha256` file). This shows the file was not changed on the way to you; it is not a signature.
 
+From 0.4.0 you can also check where each download was built, and from which commit: see [Verifying releases](docs/VERIFYING-RELEASES.md).
+
 To make the commands below shorter, rename the file to `indefessus` (`indefessus.exe` on Windows).
 
 **Or build it** with [Rust](https://rustup.rs) 1.89 or newer (`rustup update stable`):
