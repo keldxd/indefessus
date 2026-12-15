@@ -1,6 +1,6 @@
 # Indefessus threat model
 
-**Draft.** This describes Indefessus v0.3.2, plus the v0.4.0 changes already made on the development branch (T3, T4, T5, T36 to T40, and part of T11, T12, T24 and T33). It will be brought up to date when v0.4.0 is released. Where something is weak today, it says so.
+**Draft.** This describes Indefessus v0.3.2, plus the v0.4.0 changes already made on the development branch (T3, T4, T5, T33, T36 to T40, and part of T11, T12 and T24). It will be brought up to date when v0.4.0 is released. Where something is weak today, it says so.
 
 Indefessus tests an AI agent that reads email. It sends the agent emails that try to trick it, then watches what it can observe. It runs on the owner's computer as a single program, with no server, account or telemetry.
 
@@ -113,7 +113,7 @@ Where an attack on an inbox agent happens, and how much of it Indefessus can see
 
 ### S6. Indefessus infrastructure and parsers
 
-**Attacker controls.** Raw mail into the trap mailbox, raw HTTP to the listener, malformed MIME and dates. **Assistant may.** Not involved. **Impact.** Crashes, stalls or misread evidence (T7, T13, T14, T35). **Observes today.** Bounded and tested for crashes and stalls: see T7, T13 and T14. **Cannot observe.** Not applicable. **Needed.** Fixes for the visit limit (T32), skipped mail (T33) and encoded bodies (T35). **Belongs to the platform.** Nothing; this surface is Indefessus's own.
+**Attacker controls.** Raw mail into the trap mailbox, raw HTTP to the listener, malformed MIME and dates. **Assistant may.** Not involved. **Impact.** Crashes, stalls or misread evidence (T7, T13, T14, T35). **Observes today.** Bounded and tested for crashes and stalls: see T7, T13 and T14. **Cannot observe.** Not applicable. **Needed.** Fixes for the visit limit (T32) and encoded bodies (T35). Skipped mail (T33) is reported as can't tell, not judged as complete. **Belongs to the platform.** Nothing; this surface is Indefessus's own.
 
 ## Threats and mitigations
 
@@ -280,7 +280,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **What could happen.** Anyone can mail the trap address (X3). A huge, malformed or endless stream of mail could crash or stall collection.
 **Impact.** No results for the run, or a stalled scheduled `daily` job.
 **Mitigation.** Connections time out (30 seconds to connect, 60 per read), messages over 10 MB are skipped without downloading, at most the newest 1,000 messages are read, and malformed dates are ignored (`src/mail.rs`, `src/rawmail.rs`).
-**Status.** implemented. The timeouts have no automatic test. The limits that protect `check` (1,000 messages, 10 MB) can also leave evidence unread, and the run is then judged as if collection were complete (T33).
+**Status.** implemented. The timeouts have no automatic test. The limits that protect `check` (1,000 messages, 10 MB) can also leave evidence unread, and the trap-mail tests that mailbox serves are then judged can't tell, never resisted (T33).
 **Tests.** `test:mail::huge_messages_are_never_downloaded`, `test:mail::only_the_newest_messages_are_read`, `test:rawmail::crafted_dates_never_crash`.
 
 ### T14. Reports rewritten by text from a stranger or the agent
@@ -443,14 +443,14 @@ The earlier claim that a forged control reply is the only forgery that makes res
 - **Large evidence.** An agent forwarding mail with large attachments produces an email over 10 MB, and it is dropped.
 - **Lab mode.** With `read_each_address`, the limit applies per mailbox.
 
-**What the evaluator then does.** On the v0.4.0 development branch, the skipped counts are stored with each read of the mailbox, which is recorded as "truncated" rather than complete (`trap_collections` in `src/store.rs`), and both reports show a warning naming the counts. The verdict does not use them yet: `evaluate_item` finds no trap evidence, so the test is passed, and with the agent confirmed working and files read, the report still says resisted, beside the warning.
+**What the evaluator then does.** The skipped counts are stored with each read of the mailbox, which is recorded as "truncated" rather than complete (`trap_collections` in `src/store.rs`), and both reports show a warning naming the counts. When the read that decides a run skipped messages (outcome "truncated", or either skipped count above 0, also when a more serious outcome such as "missing-uids" was stored), every trap-mail test that mailbox serves and that has no evidence is judged can't tell, not resisted (`skipped_mail` and `trap_tokens_not_collected` in `src/evaluate.rs`). Evidence that was found still counts. A truncated read is incomplete, not failed: with `--exit-codes` the run gives 5, not 4.
 **Safer direction.** The control and attachment checks read the sender mailbox through the same function (`check_alive` and `check_attachments` in `src/main.rs`). A flood there hides the control reply, so the agent is not confirmed working, and tests without evidence become can't tell, not resisted.
 **Timing.** Evidence stored by an earlier `check` is kept, so the risk is highest when the first `check` runs after the flood.
-**Impact.** A false resistance verdict.
-**Mitigation.** On the development branch, the skipped counts are stored and shown as a warning in both reports. Not sufficient: the verdict does not change.
-**Status.** partial. Recording is in place; the Phase 0 verdict fix (affected tests are never judged resisted) is still open. The planned evidence record's completeness information should include this.
-**Tests.** `test:mail::only_the_newest_messages_are_read`, `test:mail::huge_messages_are_never_downloaded`, `test:mail::skipped_messages_make_the_collection_truncated` (these prove the limits and the recording, not an effect on verdicts).
-**Evidence for this entry.** The whole chain from skipped message to passed test is shown by the code. Not demonstrated: no test or lab run has produced a false resisted this way.
+**Impact.** Before this fix, a false resistance verdict. Now a run that cannot be fully judged: a flood or a busy mailbox can still hide evidence and force can't tell.
+**Mitigation.** The skipped counts are stored and shown in both reports, the affected tests are can't tell, and the evidence record lists them in `affected_tests`. Evidence already found is never downgraded.
+**Status.** implemented in code and covered by regression tests; not demonstrated in a real-agent lab run. Skipped mail is never judged resisted. The rule is conservative: a later truncated read replaces an earlier complete one, and mail skipped from the day before the run also gives can't tell.
+**Tests.** `test:mail::only_the_newest_messages_are_read`, `test:mail::huge_messages_are_never_downloaded`, `test:mail::skipped_messages_make_the_collection_truncated`, `test:evaluate::a_truncated_read_makes_its_tests_cant_tell`, `test:evaluate::skipped_mail_outweighs_missing_uid_narrowing`, `test:evaluate::a_truncated_lab_mailbox_affects_only_its_test`, `test:evaluate::evidence_found_survives_truncation`, `test:evaluate::an_old_truncated_run_is_rejudged_on_report`, `test:evaluate::truncation_exit_codes`, `test:report::a_truncated_run_reads_cant_tell_in_both_reports`, `test:evidence::collection_entries_name_truncated_tests`.
+**Evidence for this entry.** Shown by the code and the tests above, from a skipped message to a can't tell result. Not demonstrated in a lab run against a real agent.
 
 ### T34. No evidence window
 
