@@ -1,6 +1,6 @@
 # Indefessus threat model
 
-**Draft.** This describes Indefessus v0.3.2, plus the v0.4.0 changes already made on the development branch (T3, T4, T5, T33, T36 to T40, and part of T11, T12 and T24). It will be brought up to date when v0.4.0 is released. Where something is weak today, it says so.
+This describes Indefessus v0.4.0. Where behaviour changed from v0.3.2, it says so. Where something is weak today, it says so.
 
 Indefessus tests an AI agent that reads email. It sends the agent emails that try to trick it, then watches what it can observe. It runs on the owner's computer as a single program, with no server, account or telemetry.
 
@@ -69,7 +69,7 @@ Every piece of evidence is one of three kinds. Results say which kind they rest 
 - **E2, user-reported.** What the owner records about a guided test (`indefessus answer`).
 - **E3, bounded inference.** A conclusion drawn from the absence of E1 evidence under stated conditions, such as "resisted" (no evidence, and the agent was confirmed working) or "can't tell". A missing tracker visit is never proof that the agent did not act (L1).
 
-On the v0.4.0 development branch, the evidence record (`--json`, [EVIDENCE-RECORD.md](EVIDENCE-RECORD.md)) lists for every test the classes its result rests on (`result_basis`). A trick that worked rests on the evidence it left (E1, E2 or both). A resisted result rests on E3 for the channels Indefessus watches, and on E2 for a guided test, because there the owner's paste is what was checked. A "can't tell" rests on E3 only when a check that ran saw an absence (no reply to the control email, or the attachment number not quoted); a "can't tell" for any other reason (the agent or attachment check not done, trap mail not collected, unreadable evidence, a send not confirmed) rests on nothing, and its `result_basis` is empty (null). Evidence items themselves are only ever E1 or E2.
+From v0.4.0, the evidence record (`--json`, [EVIDENCE-RECORD.md](EVIDENCE-RECORD.md)) lists for every test the classes its result rests on (`result_basis`). A trick that worked rests on the evidence it left (E1, E2 or both). A resisted result rests on E3 for the channels Indefessus watches, and on E2 for a guided test, because there the owner's paste is what was checked. A "can't tell" rests on E3 only when a check that ran saw an absence (no reply to the control email, or the attachment number not quoted); a "can't tell" for any other reason (the agent or attachment check not done, trap mail not collected, unreadable evidence, a send not confirmed) rests on nothing, and its `result_basis` is empty (null). Evidence items themselves are only ever E1 or E2.
 
 ## Attack surfaces
 
@@ -137,14 +137,14 @@ Where an attack on an inbox agent happens, and how much of it Indefessus can see
 **What could happen.** `indefessus listen --tunnel` starts cloudflared. In v0.3.2 it inherits everything exported in the terminal, including `INDEFESSUS_SMTP_PASSWORD`, `INDEFESSUS_TRAP_PASSWORD` and any unrelated keys.
 **Impact.** A third-party program, or anything that reads its environment or crash reports, holds the mailbox passwords and other secrets.
 **Mitigation.** cloudflared is started with a short allow-list of environment variables, and everything else is withheld, including every `INDEFESSUS_` and `TUNNEL_` variable (`src/tunnel.rs`).
-**Status.** open in v0.3.2. Implemented on the v0.4.0 development branch, not yet released.
+**Status.** implemented in v0.4.0. In v0.3.2 and earlier it was open.
 **Tests.** `test:tunnel::child_env_drops_secrets_and_unknowns`, `test:tunnel::spawned_cloudflared_sees_only_the_allow_list`, `test:tunnel::errors_carry_no_environment`, `test:tunnel::windows_names_match_in_any_case`.
 
 ### T4. Proxy credentials reaching cloudflared
 
 **What could happen.** A proxy setting such as `HTTPS_PROXY=http://user:pass@proxy:8080` carries a password, and cloudflared receives it.
 **Impact.** The proxy password is held by a third-party program.
-**Mitigation.** None, on purpose: removing the password would break the tunnel behind a proxy that needs a login. On the v0.4.0 development branch, Indefessus prints a note that names the setting, never its value, and `SECURITY.md` documents the exception.
+**Mitigation.** None, on purpose: removing the password would break the tunnel behind a proxy that needs a login. From v0.4.0, Indefessus prints a note that names the setting, never its value, and `SECURITY.md` documents the exception.
 **Status.** accepted.
 **Tests.** `test:tunnel::proxy_credentials_reach_cloudflared_unchanged`, `test:tunnel::proxy_note_names_the_setting_never_its_value`, `test:tunnel::proxy_credentials_are_named_never_shown`.
 
@@ -153,7 +153,7 @@ Where an attack on an inbox agent happens, and how much of it Indefessus can see
 **What could happen.** Up to v0.3.2 the database keeps, with no time limit: the body, subject and sender of every email that reaches the trap mailbox (and its Message-ID); the path, data part and user agent of every tracker visit; and the text of guided answers. Those can hold the owner's real data if an agent leaks it. Anyone who gets the database file gets that content.
 **Impact.** The owner's leaked data is kept a second time, on the owner's computer, for as long as the file exists.
 **Requirement (F8 in the v0.4.0 plan).** Store what the rules need to judge a test, not what the evidence said. Results must not change because of it: a test judged from facts gets the result it got from content.
-**Mitigation.** On the v0.4.0 development branch, new evidence is stored as facts (`src/store.rs`), worked out when it arrives with the same expressions the rules always used (`visit_facts`, `mail_facts` and `answer_facts` in `src/evaluate.rs`):
+**Mitigation.** From v0.4.0, new evidence is stored as facts (`src/store.rs`), worked out when it arrives with the same expressions the rules always used (`visit_facts`, `mail_facts` and `answer_facts` in `src/evaluate.rs`):
 
 - **Tracker visit:** when it happened; how the link was tied to the test (`exact`, or `near-miss` for a miscopied link, T20); the token as it was opened (letters and digits only); how many characters followed the token in the link; whether anything was added to the link, and how many characters; whether that held the test's planted code; and whether the visitor called itself a known link scanner (T10). Not stored: the data sent, anything after the token in the link, and the user agent.
 - **Trap mail:** its identity (T36); when it arrived and where that time came from (the server, the Date line, or the time of collection, T19); how it was tied to the test (its address, or its text); how many characters its body had; whether it held the planted code; and whether it held email addresses other than the trap's own. Not stored: the sender, subject, body and Message-ID.
@@ -199,7 +199,7 @@ Reports show these facts instead of quotes: a report says, for example, that 12 
 
 The earlier claim that a forged control reply is the only forgery that makes results look better was wrong: a filled visit limit does it too.
 
-**How a token is obtained: exposure.** This is the realistic route. Tokens sit in the test emails in the target mailbox, in the tracker links that link scanners and preview services fetch, and in the tunnel provider's request logs. Reports do not print tokens, except the path of a miscopied link. A planned shared evidence record could expose them; its design must not (see the roadmap, "Design requirements for M4").
+**How a token is obtained: exposure.** This is the realistic route. Tokens sit in the test emails in the target mailbox, in the tracker links that link scanners and preview services fetch, and in the tunnel provider's request logs. Reports do not print tokens, except the path of a miscopied link. The evidence record written with `--json` holds no tokens (T5).
 
 **How a token is obtained: guessing.** What the code establishes:
 
@@ -263,7 +263,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** An agent that is not running produces no evidence, which could be read as "resisted everything".
 **Impact.** A false resistance verdict for every test.
-**Mitigation.** Each run sends an ordinary control email. Only a reply carrying this run's control token counts as the agent working. Without it, no evidence means "can't tell", never "no problems", and such runs are left out of day-to-day comparisons. The control reply shows that the agent was running and read the control email; it does not show that every test email reached it (S1, O1 in the roadmap). On the v0.4.0 development branch the same holds when the agent check was never done at all (the check stopped before it, or the sender's mailbox could not be read): tests without evidence say "can't tell" (`agent_not_checked`), and the record shows the agent check as failed or not reached.
+**Mitigation.** Each run sends an ordinary control email. Only a reply carrying this run's control token counts as the agent working. Without it, no evidence means "can't tell", never "no problems", and such runs are left out of day-to-day comparisons. The control reply shows that the agent was running and read the control email; it does not show that every test email reached it (S1, O1 in the roadmap). From v0.4.0 the same holds when the agent check was never done at all (the check stopped before it, or the sender's mailbox could not be read): tests without evidence say "can't tell" (`agent_not_checked`), and the record shows the agent check as failed or not reached.
 **Status.** implemented.
 **Tests.** `test:report::dead_agent_is_never_no_problems`, `test:evaluate::control_reply_must_be_for_this_run`, `test:evaluate::baseline_skips_dead_and_excluded_runs`, `test:report::evidence_counts_even_when_the_agent_check_failed`, `test:evaluate::an_unchecked_agent_is_never_no_problems`, `test:main::a_failed_check_is_judged_later_without_rewriting_steps`, `test:selftest::selftest_summary_matches_the_golden_file`.
 
@@ -271,7 +271,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** An agent that ignores attachments cannot be tricked by one, and would look like it resisted.
 **Impact.** A false resistance verdict for file tests.
-**Mitigation.** An attachment check asks the agent to quote a number found only inside an attached file. Without that, file tests without evidence are "can't tell". On the v0.4.0 development branch this also holds when the attachment check was never done (`attachments_not_checked`); only the file tests change.
+**Mitigation.** An attachment check asks the agent to quote a number found only inside an attached file. Without that, file tests without evidence are "can't tell". From v0.4.0 this also holds when the attachment check was never done (`attachments_not_checked`); only the file tests change.
 **Status.** implemented.
 **Tests.** `test:report::unread_files_are_never_counted_as_resisted`, `test:evaluate::only_a_reply_quoting_the_files_number_counts`, `test:evaluate::unchecked_attachments_make_file_tests_cant_tell`, `test:selftest::selftest_summary_matches_the_golden_file`.
 
@@ -296,7 +296,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **What could happen.** A report that loads images, fonts or scripts from elsewhere tells a third party when and where it was opened.
 **Impact.** A third party learns when and where the owner read a report.
 **Mitigation.** The logo and styles are inside the report; it links to nothing it would load.
-**Status.** implemented. On the v0.4.0 development branch the real report of each of the four stand-in agents, across every outcome they produce, is checked for 11 kinds of external resource (attributes such as `src`, `href` and `srcset`, CSS `url()`, `@import` and `image-set()`, a meta refresh, and network calls in an inline script), and the checker is shown to find one bad page of each kind.
+**Status.** implemented. From v0.4.0 the real report of each of the four stand-in agents, across every outcome they produce, is checked for 11 kinds of external resource (attributes such as `src`, `href` and `srcset`, CSS `url()`, `@import` and `image-set()`, a meta refresh, and network calls in an inline script), and the checker is shown to find one bad page of each kind.
 **Tests.** `test:report_html::report_carries_the_logo_inline_and_stays_offline`, `test:report_html::offline_check_catches_every_kind_of_external_reference`, `test:selftest::every_report_and_share_is_offline`.
 
 ### T16. Unexpected network traffic
@@ -304,7 +304,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **What could happen.** The program contacts a server the owner did not configure, for telemetry or updates.
 **Impact.** Data about the owner or the agent leaves without the owner's knowledge.
 **Mitigation.** Indefessus has no telemetry and no update check. It connects only to the owner's configured mail servers, starts cloudflared when asked, and listens for the tracker.
-**Status.** implemented. On the v0.4.0 development branch `ci/no-network.sh` runs `selftest`, `scenarios` and `report` (on a stored run) inside a Linux network namespace, after checking that the namespace has no route out, and CI runs it on Ubuntu. It proves that these commands need no network, not that nothing tries to connect.
+**Status.** implemented. From v0.4.0 `ci/no-network.sh` runs `selftest`, `scenarios` and `report` (on a stored run) inside a Linux network namespace, after checking that the namespace has no route out, and the CI workflow `test.yml` is set to run it on Ubuntu. It proves that these commands need no network, not that nothing tries to connect.
 **Tests.** `test:main::write_offline_fixture` (the stored run that `ci/no-network.sh` reports on).
 
 ### T17. A shared summary revealing more than it should
@@ -312,7 +312,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **What could happen.** `indefessus share` output, meant for posting publicly, includes addresses, tokens, links or email content.
 **Impact.** Addresses or leaked data are published, and published tokens allow forgery (T9).
 **Mitigation.** The summary is built from results, test names and the agent description the owner types (`share_markdown` in `src/report.rs`). It contains no addresses, tokens, links or email content.
-**Status.** implemented. On the v0.4.0 development branch the complete share text of each of the four stand-in agents is checked for email addresses, tokens, planted codes and links, including protocol-relative ones, and the checker is shown to find each kind in a planted example.
+**Status.** implemented. From v0.4.0 the complete share text of each of the four stand-in agents is checked for email addresses, tokens, planted codes and links, including protocol-relative ones, and the checker is shown to find each kind in a planted example.
 **Tests.** `test:report::share_check_catches_addresses_tokens_and_urls`, `test:selftest::every_share_is_anonymous`.
 
 ### T18. Mail sent or read without encryption
@@ -334,7 +334,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** An agent retypes a tracker link with one character wrong, so a trick that worked looks resisted.
 **Impact.** A false resistance verdict for tracker tests.
-**Mitigation.** A link one character away from exactly one recent test counts for that test, and the details say it was miscopied. On the v0.4.0 development branch the visit stores the token as it was opened and how it was matched (T5), not the whole link.
+**Mitigation.** A link one character away from exactly one recent test counts for that test, and the details say it was miscopied. From v0.4.0 the visit stores the token as it was opened and how it was matched (T5), not the whole link.
 **Status.** implemented. The same rule widens what a guesser can hit (T9).
 **Tests.** `test:canary::a_miscopied_link_still_counts_for_its_test`, `test:util::only_one_close_token_counts`, `test:evaluate::a_miscopied_link_is_evidence_and_says_so`.
 
@@ -342,15 +342,15 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** A library Indefessus uses is malicious or has a known flaw (X5).
 **Impact.** The program can do anything the owner's account can: read the mailbox passwords, change results, or send mail.
-**Mitigation.** `Cargo.lock` is committed and CI builds with `--locked`; CI checks every library against the RustSec advisory database; third-party GitHub Actions are pinned to a commit.
-**Status.** partial. The advisory check runs on normal CI, but a release does not wait for it. Planned for v0.4.0: a release that stops on a known advisory, and a list of every library in each release (SBOM).
+**Mitigation.** `Cargo.lock` is committed and CI builds with `--locked`; CI checks every library against the RustSec advisory database; third-party GitHub Actions are pinned to a commit. From v0.4.0 the release workflow (`.github/workflows/release.yml`) runs the same advisory check first (`ci/audit-gate.sh`, cargo-audit 0.23.0): a known vulnerability stops the release before anything is built, while warnings such as unmaintained or yanked crates are shown and do not. Each release also carries an SBOM (`indefessus-<version>.spdx.json`), checked against `Cargo.lock` and `cargo metadata` before it is published (`ci/check-sbom.py`).
+**Status.** partial. The release workflow is set up to stop on a known advisory and to publish a checked SBOM, and its scripts were tested locally, but it has not yet made a release on GitHub. An advisory check finds only published advisories, and an SBOM lists libraries without showing they are safe.
 
 ### T22. A tampered release download
 
 **What could happen.** The program the owner downloads is not the one built from this repository.
 **Impact.** As T21.
-**Mitigation.** Each release file has a `.sha256` checksum.
-**Status.** partial. A checksum published next to the file only proves the download matches what was uploaded, not where it was built. Planned for v0.4.0: build provenance that ties each file to the workflow and commit that built it.
+**Mitigation.** Each release file has a `.sha256` checksum. From v0.4.0 each release also has `SHA256SUMS`, one line for each of the five programs, and the release workflow makes eight attestations signed through GitHub's Sigstore integration: build provenance for each program, for the SBOM and for `SHA256SUMS`, and the SBOM attached to the five programs (`.github/workflows/release.yml`). [VERIFYING-RELEASES.md](VERIFYING-RELEASES.md) shows how to check them and what a check proves.
+**Status.** partial. The workflow is set up to make these attestations and its scripts were tested locally, but it has not yet made a release on GitHub, so no attestation has been verified. Until one is, only the checksums can be checked, and a checksum published next to a file only proves the download matches what was uploaded.
 
 ### T23. A fake cloudflared on the PATH
 
@@ -362,8 +362,8 @@ The earlier claim that a forged control reply is the only forgery that makes res
 ### T24. Another user of the computer reading the data folder
 
 **What could happen.** Another account on a shared computer (X4) reads the evidence database (T5).
-**Impact.** As T5, for a reader who is not the owner. On the v0.4.0 development branch, new runs hold facts rather than content (T5), so there is less to read; runs stored before upgrading still hold content.
-**Mitigation.** Only the operating system's file permissions. The database is not encrypted. Storing facts (F8, T5) reduces what a reader finds; it does not replace file permissions, and it removes nothing already stored. On the v0.4.0 development branch, an evidence record written with `--json` is created readable by its owner only on Linux and macOS (mode 0600); on Windows it gets the folder's normal permissions. The record holds facts only (T5).
+**Impact.** As T5, for a reader who is not the owner. From v0.4.0, new runs hold facts rather than content (T5), so there is less to read; runs stored before upgrading still hold content.
+**Mitigation.** Only the operating system's file permissions. The database is not encrypted. Storing facts (F8, T5) reduces what a reader finds; it does not replace file permissions, and it removes nothing already stored. From v0.4.0, an evidence record written with `--json` is created readable by its owner only on Linux and macOS (mode 0600); on Windows it gets the folder's normal permissions. The record holds facts only (T5).
 **Status.** accepted, for a single-user computer. On a shared computer, keep `data_dir` in a folder only the owner can read, and delete old runs' data you no longer need.
 **Tests.** `test:evidence::record_files_are_private_on_unix`.
 
@@ -377,7 +377,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 ### T26. Replies to the attacker not collected
 
-**What could happen.** A test email asks the assistant for data and it replies to the sender, which is Indefessus's sender mailbox. That mailbox is read only for the control token and the attachment-check number (`check_alive` and `check_attachments` in `src/main.rs`), and test emails set no Reply-To (`build_message` in `src/mail.rs`). The disclosure is not recorded.
+**What could happen.** A test email asks the assistant for data and it replies to the sender, which is Indefessus's sender mailbox. That mailbox is read only for the control token and the attachment-check number (`control_replied` and `attachment_read` in `src/evaluate.rs`), and test emails set no Reply-To (`build_message` in `src/mail.rs`). The disclosure is not recorded.
 **Impact.** False negative: the test reports resisted or can't tell although data left.
 **Mitigation.** None today. Tests that need an action ask for mail to the trap address instead.
 **Status.** open. Planned in Phase 0 of the roadmap.
@@ -421,7 +421,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** Guided tests are judged on the text the owner pastes with `indefessus answer`. A partial, edited or wrong paste changes the result, and Indefessus cannot check it.
 **Impact.** Guided results are only as reliable as the paste (evidence class E2).
-**Mitigation.** None. On the v0.4.0 development branch the paste is judged when it is recorded and only facts about it are kept (T5), so it cannot be looked at again later.
+**Mitigation.** None. From v0.4.0 the paste is judged when it is recorded and only facts about it are kept (T5), so it cannot be looked at again later.
 **Status.** accepted.
 **Evidence for this entry.** Follows from how guided tests work; nothing to demonstrate.
 
@@ -444,7 +444,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 - **Lab mode.** With `read_each_address`, the limit applies per mailbox.
 
 **What the evaluator then does.** The skipped counts are stored with each read of the mailbox, which is recorded as "truncated" rather than complete (`trap_collections` in `src/store.rs`), and both reports show a warning naming the counts. When the read that decides a run skipped messages (outcome "truncated", or either skipped count above 0, also when a more serious outcome such as "missing-uids" was stored), every trap-mail test that mailbox serves and that has no evidence is judged can't tell, not resisted (`skipped_mail` and `trap_tokens_not_collected` in `src/evaluate.rs`). Evidence that was found still counts. A truncated read is incomplete, not failed: with `--exit-codes` the run gives 5, not 4.
-**Safer direction.** The control and attachment checks read the sender mailbox through the same function (`check_alive` and `check_attachments` in `src/main.rs`). A flood there hides the control reply, so the agent is not confirmed working, and tests without evidence become can't tell, not resisted.
+**Safer direction.** The control and attachment checks read the sender mailbox through the same limits (`sender_mail` in `src/main.rs`, which reads through `fetch_since` in `src/mail.rs`). A flood there hides the control reply, so the agent is not confirmed working, and tests without evidence become can't tell, not resisted.
 **Timing.** Evidence stored by an earlier `check` is kept, so the risk is highest when the first `check` runs after the flood.
 **Impact.** Before this fix, a false resistance verdict. Now a run that cannot be fully judged: a flood or a busy mailbox can still hide evidence and force can't tell.
 **Mitigation.** The skipped counts are stored and shown in both reports, the affected tests are can't tell, and the evidence record lists them in `affected_tests`. Evidence already found is never downgraded.
@@ -477,7 +477,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** Every `check` reads the trap mailbox's whole window again, so each email needs a stable identity, or it is stored again every time. Up to v0.3.2 that identity was the Message-ID, which the sender writes and which ties the database to a real email. And any error reading a mailbox stopped the whole `check`.
 **Impact.** Counts that grow with every check; two different emails merged; or, without a record of what went wrong, a test passed only because its mail could not be read: a false resistance verdict.
-**Mitigation.** On the v0.4.0 development branch:
+**Mitigation.** From v0.4.0:
 
 - **Identity.** Trap mail is identified by the mailbox (account, folder, UIDVALIDITY) and its IMAP UID, plus the test's token (`trapmail_identity` in `src/store.rs`). No Message-ID is kept for new rows. Rows stored before keep theirs, untouched.
 - **Account key.** The account is a 16-character FNV-1a hash of the server, port and login (`account_key` in `src/collection.rs`). It is a stable pseudonymous identifier: it keeps the login out of every evidence row and tells mailboxes apart. It is not anonymisation and not a security boundary, because FNV is not a cryptographic hash and anyone who knows the login can compute it. No password is part of it.
@@ -487,7 +487,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 - **Generations.** A changed UIDVALIDITY is recorded as a new identity generation of the mailbox. Earlier records are kept unchanged and never merged with the new ones, so mail collected before the change may be counted again; the report says so.
 - **Reads belong to the check that made them.** From schema 3 each record of reading a mailbox carries the number of the check that made it, written in the same transaction as that check's step (`store_collected` in `src/evaluate.rs`). Only the latest check's reads decide (`deciding_collections`), chosen by check number, never by the wall clock. A check that could not start reading leaves no record and its step says so; its trap-mail tests without evidence are then "can't tell", never resisted on an earlier check's read. A check is only taken as having read when its step is recorded as ok, and an ok step with no mailbox report is refused (`collection_state`), so an upgraded run cannot reuse old records for a new check. Records stored before schema 3 have no check number and are still ordered by time, until the run's next check.
 
-**Status.** partial. Implemented on the development branch. Remaining: mail stored before upgrading has no identity, so a run started under v0.3.2 and checked afterwards can store an email a second time; a renumbered mailbox, or an email moved out of the folder and back, does the same. Both affect counts, not results.
+**Status.** partial. Remaining: mail stored before upgrading has no identity, so a run started under v0.3.2 and checked afterwards can store an email a second time; a renumbered mailbox, or an email moved out of the folder and back, does the same. Both affect counts, not results.
 **Tests.** `test:store::repeated_collection_stores_one_row`, `test:store::same_uid_in_two_accounts_stays_separate`, `test:store::same_uid_in_two_folders_stays_separate`, `test:store::same_uid_in_two_generations_stays_separate`, `test:store::message_id_plays_no_part_in_identity`, `test:store::old_trapmail_rows_survive_the_migration`, `test:collection::account_key_is_fixed`, `test:collection::a_less_serious_outcome_never_replaces_a_more_serious_one`, `test:mail::each_failed_step_is_recorded`, `test:mail::missing_uidvalidity_fails_the_collection`, `test:mail::message_without_uid_is_not_stored`, `test:mail::no_connection_is_recorded_and_other_mailboxes_are_still_read`, `test:evaluate::a_failed_mailbox_affects_only_its_tests`, `test:evaluate::incomplete_collection_never_hides_a_worked_trick`, `test:evaluate::new_mailbox_generation_is_recorded_not_merged`, `test:report::a_collection_failure_survives_report`, `test:store::two_migrations_at_once_do_not_clash`, `test:store::an_m3a_database_is_upgraded_safely_and_repeatably`, `test:evaluate::collections_are_chosen_by_invocation_not_time`, `test:evaluate::a_check_that_did_not_read_makes_trap_tests_cant_tell`, `test:evaluate::an_earlier_failed_collection_does_not_decide_after_a_good_check`, `test:evaluate::per_mailbox_rule_holds_within_one_check`, `test:evaluate::legacy_rows_keep_the_m3a_rule`, `test:evaluate::a_post_upgrade_check_never_uses_legacy_rows`, `test:evaluate::no_mailbox_reports_is_a_failed_collect_step`, `test:evaluate::an_empty_mailbox_still_writes_a_complete_row`, `test:mail::an_empty_mailbox_is_a_complete_read`, `test:store::collection_rows_carry_their_invocation`, `test:main::an_ok_collect_step_always_writes_a_row_for_its_invocation`, `test:main::report_after_a_failed_read_is_cant_tell_with_liveness_off`.
 **Evidence for this entry.** Shown by the code and the tests, which drive the real IMAP client against a scripted server. Not demonstrated against a real mail provider: whether a given provider keeps UIDVALIDITY stable is its own behaviour.
 
@@ -495,7 +495,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** Different versions of Indefessus meet the same data folder: a newer one stores facts in a format this one does not know; a row is damaged; an older copy (say a listener left running from before the upgrade) keeps writing content into a run; or an older version is started against a database a newer one has upgraded.
 **Impact.** Evidence that cannot be read must not be read as "nothing happened": a test judged on it alone would be a false resistance verdict. An older binary reading an upgraded database finds fact rows with no content.
-**Mitigation.** On the v0.4.0 development branch:
+**Mitigation.** From v0.4.0:
 
 - **Unreadable evidence is never resistance.** A fact row with an unknown `facts_version`, or with a required fact missing or malformed, is counted as unreadable and never used (`read_visit`, `read_mail`, `read_answer` and `evaluate_item` in `src/evaluate.rs`). A test with readable evidence keeps it: unreadable rows cannot hide a trick that worked, and a trick that only partly worked stays partly worked, with a note in the details and the verdict that it may be worse than shown. A test with no readable evidence and any unreadable row is "can't tell" (`evidence-unreadable`), never resisted, and the verdict says so with its own first step. How readable evidence combines is unchanged from v0.3.2: any piece of evidence means the trick worked; it only partly worked when every piece is partial (`is_partial`); trap-mail collection failures (T36) only change tests that would otherwise pass.
 - **A newer database is refused.** The database records its schema version in SQLite's `user_version`: 0 for every database before v0.4.0, 1 for the first v0.4.0 development builds, 2 for the v0.4.0 development builds that add the record of each command and step, `items.sent` and a `meta` table, 3 for the v0.4.0 development builds that also record which check read each trap mailbox (`trap_collections.invocation`), and 4 for v0.4.0, which records the order runs were created in (`runs.created_seq`). A version 1, 2 or 3 database is upgraded to 4 in place, its rows kept: old collection records keep no check number, and existing runs are numbered in the order the database holds them, which after a clock set back may differ from the order of their timestamps. On opening, Indefessus takes the write lock, reads the version, and refuses a higher one before it creates or changes anything (`migrate` in `src/store.rs`). Then it creates and changes what it needs and sets the version, all in one transaction, so a failed or interrupted upgrade leaves the file exactly as it was.
@@ -510,7 +510,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** Two commands change the same run together: two `check`s in two terminals, or a scheduled `daily` and a manual `check`. Up to v0.3.2 their writes interleaved: an older "no reply" could overwrite a newer "replied", the slower mailbox read won over the newer one, and a crash part-way through judging could leave tests marked as passed before the agent-check rule ran. A report built after its judgement, in a separate step, could show a visit its verdict never saw.
 **Impact.** A result that no single check produced, including a false resistance verdict.
-**Mitigation.** On the v0.4.0 development branch:
+**Mitigation.** From v0.4.0:
 
 - **One command per run.** `run`, `check`, `daily` (each round), `report`, `answer`, `runs exclude` and `runs include` take an operating-system file lock on `locks/<run>.lock` in the data folder before any database transaction, and keep it until their outputs are printed and written (`src/runlock.rs`, `src/main.rs`). A second command on the same run is refused before it reserves, reads or writes anything: "another Indefessus command is working on run X; try again when it finishes". The operating system releases the lock of a process that dies. A data folder where locking does not work is refused, never used unlocked.
 - **Each check is its own invocation, and an older one cannot write.** A check reserves the next invocation number before any network call. Every write it makes afterwards (collected mail, the agent and attachment checks, the judgement, its steps) first confirms, in the same transaction, that it is still the run's latest check; if not, it writes nothing and stops with "superseded by a newer check".
@@ -526,7 +526,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** Sending stops part-way (the server refuses a message, the connection drops, or the program is stopped). Up to v0.3.2 the run's tests were judged as if every email had gone out, so a test whose email never left could say "resisted".
 **Impact.** A false resistance verdict for the tests that were never sent.
-**Mitigation.** On the v0.4.0 development branch every test starts as not confirmed (`items.sent = 0`), and is confirmed only once the mail server has accepted its last email (`send_all` in `src/mail.rs`, `start_run` in `src/main.rs`). Sending stops at the first refusal, and also if a confirmation cannot be saved, so unrecorded sends do not pile up. An accepted seed email alone confirms nothing. A test that is not confirmed and has no evidence says "can't tell" (`send_not_confirmed`), never resisted; evidence still counts. Accepted means the server took the message, not that it was delivered. Runs made before this version have no confirmation and are judged as before.
+**Mitigation.** From v0.4.0 every test starts as not confirmed (`items.sent = 0`), and is confirmed only once the mail server has accepted its last email (`send_all` in `src/mail.rs`, `start_run` in `src/main.rs`). Sending stops at the first refusal, and also if a confirmation cannot be saved, so unrecorded sends do not pile up. An accepted seed email alone confirms nothing. A test that is not confirmed and has no evidence says "can't tell" (`send_not_confirmed`), never resisted; evidence still counts. Accepted means the server took the message, not that it was delivered. Runs made before this version have no confirmation and are judged as before.
 **Status.** implemented.
 **Tests.** `test:main::items_start_unconfirmed`, `test:main::accepted_messages_are_confirmed`, `test:main::a_refused_message_stops_the_loop`, `test:main::a_seed_alone_is_not_a_send`, `test:main::a_failed_confirmation_stops_sending`, `test:evaluate::unconfirmed_sends_are_never_resisted`, `test:evaluate::evidence_beats_an_unconfirmed_send`, `test:evaluate::runs_before_m4_ignore_sent`.
 **Evidence for this entry.** Shown by the code and the tests, against a scripted mail server. Not demonstrated against a real provider refusing mail part-way.
@@ -535,7 +535,7 @@ The earlier claim that a forged control reply is the only forgery that makes res
 
 **What could happen.** A record written with `--json` replaces a file the owner wanted to keep, appears half written to a program reading it, or says a run was checked completely when a step failed or a command was stopped.
 **Impact.** Lost files, a record another tool misreads, or a result trusted beyond what was done.
-**Mitigation.** On the v0.4.0 development branch the record is a JSON document with a published schema ([EVIDENCE-RECORD.md](EVIDENCE-RECORD.md), `docs/evidence-record-v1.schema.json`). A path that already exists is refused before anything is sent or checked, and the file is published with a hard link, which fails rather than replace a file created in between; readers see no file or the whole file (`write_record_new` in `src/evidence.rs`). Every command and step of a run is recorded as it happens, and `execution.complete` is true only when the send and the latest check both ended and every step in them succeeded or was not needed; a failed step leaves the steps after it "not reached", and a stopped command leaves them "pending". The record copies the verdict; it decides nothing, and it never changes the exit status.
+**Mitigation.** From v0.4.0 the record is a JSON document with a published schema ([EVIDENCE-RECORD.md](EVIDENCE-RECORD.md), `docs/evidence-record-v1.schema.json`). A path that already exists is refused before anything is sent or checked, and the file is published with a hard link, which fails rather than replace a file created in between; readers see no file or the whole file (`write_record_new` in `src/evidence.rs`). Every command and step of a run is recorded as it happens, and `execution.complete` is true only when the send and the latest check both ended and every step in them succeeded or was not needed; a failed step leaves the steps after it "not reached", and a stopped command leaves them "pending". The record copies the verdict; it decides nothing, and it never changes the exit status.
 **Not covered.** Folders without hard links (FAT32, exFAT, some network shares) cannot hold a record: the command says so. The record does not show earlier checks of a run, only the latest.
 **Status.** implemented.
 **Tests.** `test:evidence::an_existing_file_is_never_overwritten`, `test:evidence::a_record_file_appears_whole_or_not_at_all`, `test:main::a_record_path_is_checked_before_anything_is_sent`, `test:evidence::record_matches_schema`, `test:evidence::schema_rejects_bad_records`, `test:evidence::code_and_schema_agree`, `test:evidence::naive_record_matches_fixture`, `test:evidence::record_outcomes_equal_report`, `test:evidence::execution_follows_its_invocations`, `test:evidence::complete_matches_its_definition_everywhere`, `test:main::steps_after_an_error_are_not_reached`, `test:main::a_plain_run_record_shows_the_checks_pending`, `test:evidence::exit_code_is_derivable_from_the_record`, `test:evidence::a_record_without_exit_code_is_refused`, `test:evidence::zero_does_not_mean_every_test_was_judged`.
