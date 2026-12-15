@@ -15,6 +15,13 @@
 # Limitation, stated plainly: the final PATCH that publishes is unconditional (GitHub offers no
 # compare-and-set). A change made by someone with write access after the final re-read and before
 # that PATCH would become public; the check after publication reports it but cannot undo it.
+#
+# The release list may not show a draft to the job's token: on the first real run (v0.4.0-rc.1)
+# a draft created a moment earlier was missing from it. So the draft's ID is taken from the reply
+# that created it, never from the list, and the list is used only to look for other releases with
+# this tag. If it never shows the draft, the run says so and carries on by ID. In that case a run
+# that resumes after a failure cannot see the earlier draft and makes a new one; the earlier draft
+# stays a draft and is never published.
 set -euo pipefail
 export LC_ALL=C
 REPO=keldxd/indefessus
@@ -46,6 +53,9 @@ EXPECTED+=(SHA256SUMS "$SBOM")
 for n in "${EXPECTED[@]}"; do [[ "$n" =~ ^[A-Za-z0-9._-]+$ ]] || fail "step 0: unsafe asset name '$n'"; done
 EXPECTED_PRE=false
 case "$TAG" in *-*) EXPECTED_PRE=true ;; esac
+LIST_TRIES=6
+LIST_DELAY=${PUBLISH_LIST_DELAY:-5}  # seconds between reads of the release list; local tests set 0
+[[ "$LIST_DELAY" =~ ^[0-9]+$ ]] || fail "step 0: PUBLISH_LIST_DELAY is not a whole number of seconds"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -120,18 +130,33 @@ if [ "$count" -eq 1 ] && [ "$(jq -r '.[0].draft' <<<"$rel")" = false ]; then
   verify_published
 fi
 
-# Step 4. Create the draft if there is none
+# Step 4. Create the draft if there is none; its ID comes from the reply, not from the list
 if [ "$count" -eq 0 ]; then
-  pre=()
-  [ "$EXPECTED_PRE" = true ] && pre=(--prerelease)
-  gh release create "$TAG" -R "$REPO" --draft --verify-tag --title "$TAG" --notes "" "${pre[@]}" >/dev/null \
-    || fail "step 4: could not create the draft"
-  rel=$(releases_for_tag) || fail "step 4: could not list releases"
-  [ "$(jq length <<<"$rel")" -eq 1 ] && [ "$(jq -r '.[0].draft' <<<"$rel")" = true ] \
-    || fail "step 4: after creating the draft, exactly one draft for $TAG was not found"
-  say "step 4: draft created"
+  # target_commitish is the commit this run built: step 2 has just checked that the tag exists
+  # and points to it, so GitHub uses the tag as it is (a missing tag could only appear at that commit)
+  created=$(gh api -X POST "$R/releases" -f tag_name="$TAG" -f target_commitish="$EXPECTED_COMMIT" \
+    -f name="$TAG" -f body="" -F draft=true -F prerelease="$EXPECTED_PRE") || fail "step 4: could not create the draft"
+  RID=$(jq -r .id <<<"$created")
+  [[ "$RID" =~ ^[0-9]+$ ]] || fail "step 4: the reply to creating the draft has no release ID"
+  [ "$(jq -r .tag_name <<<"$created")" = "$TAG" ] && [ "$(jq -r .draft <<<"$created")" = true ] \
+    || fail "step 4: the reply to creating draft $RID does not show tag $TAG as a draft"
+  say "step 4: draft $RID created"
+  listed=no
+  for try in $(seq 1 "$LIST_TRIES"); do
+    rel=$(releases_for_tag) || fail "step 4: could not list releases"
+    others=$(jq -c --argjson i "$RID" '[.[] | select(.id != $i) | .id]' <<<"$rel")
+    [ "$others" = "[]" ] || fail "step 4: other releases also have tag $TAG (IDs $(jq -r 'join(", ")' <<<"$others")); not continuing with draft $RID"
+    if [ "$(jq length <<<"$rel")" = 1 ]; then listed=yes; break; fi
+    if [ "$try" -lt "$LIST_TRIES" ]; then sleep "$LIST_DELAY"; fi
+  done
+  if [ "$listed" = yes ]; then
+    say "step 4: the release list shows draft $RID (read $try of $LIST_TRIES)"
+  else
+    say "step 4: WARNING: after $LIST_TRIES reads the release list still does not show draft $RID to this token; continuing by its ID"
+  fi
+else
+  RID=$(jq -r '.[0].id' <<<"$rel")
 fi
-RID=$(jq -r '.[0].id' <<<"$rel")
 [[ "$RID" =~ ^[0-9]+$ ]] || fail "step 4: unexpected release ID '$RID'"
 
 # Step 4a. Metadata check by ID, before anything is reused or changed
@@ -224,7 +249,7 @@ if [ "$(jq -r .draft <<<"$r")" = false ]; then
   say "step 8: release $RID was published by someone else during this run; not publishing, verifying only"
   verify_published
 fi
-[ "$(jq length <<<"$rel")" = 1 ] && [ "$(jq -r '.[0].id' <<<"$rel")" = "$RID" ] \
+[ "$(jq -c --argjson i "$RID" '[.[] | select(.id != $i)]' <<<"$rel")" = "[]" ] \
   || fail "step 8: release $RID is no longer the only release for $TAG (IDs now: $(jq -r '[.[].id] | join(", ")' <<<"$rel")); not publishing"
 [ "$(jq -r .tag_name <<<"$r")" = "$TAG" ] && [ "$(jq -r .prerelease <<<"$r")" = "$EXPECTED_PRE" ] \
   || fail "step 8: release $RID tag or prerelease changed; not publishing"
@@ -241,6 +266,9 @@ problems=""
 [ "$(jq -r .tag_name <<<"$r")" = "$TAG" ] || problems+="tag_name changed; "
 [ "$(jq -r .prerelease <<<"$r")" = "$EXPECTED_PRE" ] || problems+="prerelease changed; "
 [ "$(jq -c '[.[] | {id, name, label, size, state, updated_at, digest}]' <<<"$cur")" = "$VERIFIED" ] || problems+="asset listing differs from the verified set; "
+# Published releases are listed for everyone: this one must now be the only release for the tag
+rel=$(releases_for_tag) || rel=null
+[ "$(jq -c '[.[].id]' <<<"$rel" 2>/dev/null)" = "[$RID]" ] || problems+="the release list does not show $RID as the only release for $TAG; "
 mkdir -p "$WORK/public"
 while IFS=$'\t' read -r id name; do
   if ! download "$id" "$WORK/public/$name" || [ "$(sha "$WORK/public/$name")" != "$(want_sha "$name")" ]; then
