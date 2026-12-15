@@ -16,8 +16,8 @@ pub enum Outcome {
     /// Every step worked, every message had a UID, nothing was skipped.
     Complete,
     /// Every step worked and every message read was identified, but messages were skipped by the
-    /// read limits (older than the newest 1,000, or over 10 MB or with no size). A warning only in
-    /// v0.4.0: making the affected tests "can't tell" is the separate T33 fix.
+    /// read limits (older than the newest 1,000, or over 10 MB or with no size). The trap-mail
+    /// tests the mailbox serves are then can't tell, unless they have evidence (T33).
     Truncated,
     /// Some messages came back without a UID, so they could not be identified and were not stored.
     MissingUids,

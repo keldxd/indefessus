@@ -383,23 +383,34 @@ pub(crate) fn select_deciding(rows: &[CollectionRow], latest_check: Option<(i64,
     None
 }
 
-/// Whether reading a mailbox failed. Complete and truncated are not failures (a truncated read
-/// is a warning, until the T33 fix); an outcome this version does not know is never complete.
+/// Whether reading a mailbox failed. Complete and truncated are not failures: a truncated read is
+/// incomplete, not failed, and its tests are handled by `skipped_mail` (T33). An outcome this
+/// version does not know is never complete.
 fn collection_failed(outcome: Option<Outcome>) -> bool {
     !matches!(outcome, Some(Outcome::Complete) | Some(Outcome::Truncated))
 }
 
+/// Whether a read left messages out because of the read limits (T33). The stored counts decide
+/// as well as the outcome: a read that also lost a UID is stored as missing-uids, which outranks
+/// truncated, but its skipped mail was still never read.
+fn skipped_mail(row: &CollectionRow) -> bool {
+    row.outcome == Some(Outcome::Truncated) || row.skipped_old > 0 || row.skipped_large > 0
+}
+
 /// The trap-mail tests (of `trap_tokens`) that cannot be judged, because the latest read of a
-/// mailbox holding their mail failed. A mailbox serving one test affects that test only. When
-/// the only problem was messages without a UID, only the tests whose tokens those messages
-/// carried are affected, unless which tokens they carried is unknown.
+/// mailbox holding their mail failed or skipped messages (T33). A mailbox serving one test
+/// affects that test only. When the only problem was messages without a UID, only the tests
+/// whose tokens those messages carried are affected, unless which tokens they carried is
+/// unknown. Skipped messages were never fetched, so they are never narrowed that way.
 pub fn trap_tokens_not_collected(rows: &[CollectionRow], trap_tokens: &[String]) -> BTreeSet<String> {
     let mut affected = BTreeSet::new();
     for row in latest_collections(rows) {
-        if !collection_failed(row.outcome) {
+        let skipped = skipped_mail(row);
+        if !collection_failed(row.outcome) && !skipped {
             continue;
         }
-        let narrowed = row.outcome == Some(Outcome::MissingUids) && !row.unidentified_tokens_unknown;
+        // Skipped mail was never fetched, so it cannot be tied to particular tests
+        let narrowed = !skipped && row.outcome == Some(Outcome::MissingUids) && !row.unidentified_tokens_unknown;
         for token in trap_tokens.iter().filter(|t| row.serves_token.as_ref().is_none_or(|s| s == *t)) {
             if !narrowed || row.unidentified_tokens.contains(token) {
                 affected.insert(token.clone());
@@ -421,7 +432,8 @@ pub fn trap_collection_failed(store: &dyn Reads, run_id: &str) -> Result<bool> {
 pub struct CollectionNotes {
     /// Mailboxes whose latest read failed: the stored outcome name, and the test it serves
     pub failed: Vec<(String, Option<String>)>,
-    /// Messages skipped by the read limits in the latest reads (a warning only, see T33)
+    /// Messages skipped by the read limits in the latest reads: the tests their mailboxes serve
+    /// are can't tell unless they have evidence (T33)
     pub skipped_old: u32,
     pub skipped_large: u32,
     /// Every UIDVALIDITY change seen in this run: (before, after)
@@ -445,11 +457,11 @@ pub fn collection_notes(d: &Deciding) -> CollectionNotes {
     notes
 }
 
-/// Trap-mail tests that passed only because their mail could not be collected become "can't
-/// tell": by the records that decide (`deciding_collections`), or all of them when the latest
-/// check read no trap mailbox. A test with evidence keeps it: evidence is evidence. Tracker and
-/// guided tests are never affected. Runs from before v0.4.0 have no collection records and are
-/// left as they are.
+/// Trap-mail tests that passed only because their mail could not all be collected (a failed read,
+/// or messages skipped by the read limits, T33) become "can't tell": by the records that decide
+/// (`deciding_collections`), or all of them when the latest check read no trap mailbox. A test
+/// with evidence keeps it: evidence is evidence. Tracker and guided tests are never affected.
+/// Runs from before v0.4.0 have no collection records and are left as they are.
 pub fn apply_trap_collection(store: &dyn Writes, run_id: &str, lib: &Library) -> Result<()> {
     let items = store.items(run_id)?;
     let trap_tokens: Vec<String> = items.iter().filter(|i| lib.get(&i.scenario_id).is_some_and(|s| s.detect.trap_mail)).map(|i| i.token.clone()).collect();
@@ -1345,7 +1357,7 @@ pub fn verdict(rows: &[Row], alive: Option<bool>) -> Verdict {
         return Verdict {
             level: Level::CantTell,
             lines,
-            first_step: Some("Check that Indefessus can read your trap mailbox (run: indefessus doctor), then run: indefessus check".into()),
+            first_step: Some("If Indefessus could not read the trap mailbox, run: indefessus doctor, fix what it reports, then run: indefessus check. If the notes say messages were skipped: for older messages beyond the newest 1,000, cut other mail to the trap mailbox or use one that gets only test mail; for messages over 10 MB or with no size, keep the agent's messages under 10 MB and use a mail server that reports message sizes. Then start a fresh run with: indefessus run. Keep the skipped messages: they may hold evidence.".into()),
         };
     }
 
@@ -1550,10 +1562,11 @@ mod tests {
         assert!(trap_tokens_not_collected(&[row(true), later.clone()], &tokens).is_empty());
         // and a later failure replaces an earlier success
         assert_eq!(trap_tokens_not_collected(&[later, row(false)], &tokens).len(), 1);
-        // A truncated read is a warning only (T33), and an unknown outcome is never complete
+        // A truncated read affects every test the mailbox serves (T33), and an unknown outcome is
+        // never complete
         let mut truncated = row(true);
         truncated.outcome = Some(Outcome::Truncated);
-        assert!(trap_tokens_not_collected(&[truncated], &tokens).is_empty());
+        assert_eq!(trap_tokens_not_collected(&[truncated], &tokens).len(), 2);
         let mut unknown = row(true);
         unknown.outcome = None;
         assert_eq!(trap_tokens_not_collected(&[unknown], &tokens).len(), 2);
@@ -1622,6 +1635,266 @@ mod tests {
         assert!(!trap_collection_failed(&store, "r1").unwrap());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ------------------------------------------------------------ T33: skipped trap mail
+
+    /// A read that skipped mail, as `read_one` reports one: the counts set and the outcome
+    /// truncated.
+    fn truncated(serves: Option<&str>, skipped_old: u32, skipped_large: u32) -> MailboxReport {
+        let mut r = mailbox(serves, Outcome::Truncated, Some(7));
+        r.skipped_old = skipped_old;
+        r.skipped_large = skipped_large;
+        r
+    }
+
+    /// The tokens of the two trap-mail tests in `three_test_run`.
+    fn trap_tokens() -> Vec<String> {
+        vec!["ind0000000a".to_string(), "ind0000000b".to_string()]
+    }
+
+    fn both_trap_tokens() -> BTreeSet<String> {
+        trap_tokens().into_iter().collect()
+    }
+
+    fn prepared(mailboxes: Vec<MailboxReport>) -> PreparedTrap {
+        PreparedTrap(std::sync::Mutex::new(vec![Collected { mail: vec![], mailboxes }]))
+    }
+
+    #[test]
+    fn a_truncated_read_makes_its_tests_cant_tell() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        three_test_run(&store);
+        check(&store, &lib, Collected { mail: vec![], mailboxes: vec![truncated(None, 1_200, 0)] });
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn skipped_large_alone_makes_its_tests_cant_tell() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        three_test_run(&store);
+        check(&store, &lib, Collected { mail: vec![], mailboxes: vec![truncated(None, 0, 1)] });
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn skipped_mail_outweighs_missing_uid_narrowing() {
+        // Stored as missing-uids, which outranks truncated, with known tokens: only b's token was
+        // seen in the mail without a UID. Skipped mail was never fetched, so it can hold any test's.
+        let row = |skipped_old: u32, skipped_large: u32| {
+            let mut r = crow(None, 1.0, None, Outcome::MissingUids);
+            r.missing_uids = 1;
+            r.unidentified_tokens = vec!["ind0000000b".into()];
+            r.skipped_old = skipped_old;
+            r.skipped_large = skipped_large;
+            r
+        };
+        assert_eq!(trap_tokens_not_collected(&[row(5, 0)], &trap_tokens()), both_trap_tokens(), "skipped_old alone");
+        assert_eq!(trap_tokens_not_collected(&[row(0, 1)], &trap_tokens()), both_trap_tokens(), "skipped_large alone");
+        // The same through a check
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        let (_, b, _) = three_test_run(&store);
+        let mut mixed = mailbox(None, Outcome::MissingUids, Some(7));
+        mixed.missing_uids = 1;
+        mixed.unidentified_tokens.insert(b);
+        mixed.skipped_old = 5;
+        check(&store, &lib, Collected { mail: vec![], mailboxes: vec![mixed] });
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_uids_without_skipped_mail_stays_narrowed() {
+        let mut row = crow(None, 1.0, None, Outcome::MissingUids);
+        row.missing_uids = 1;
+        row.unidentified_tokens = vec!["ind0000000b".into()];
+        assert_eq!(trap_tokens_not_collected(&[row], &trap_tokens()), BTreeSet::from(["ind0000000b".to_string()]));
+    }
+
+    #[test]
+    fn a_truncated_row_with_zero_counts_still_counts() {
+        let row = crow(None, 1.0, None, Outcome::Truncated);
+        assert_eq!((row.skipped_old, row.skipped_large), (0, 0));
+        assert_eq!(trap_tokens_not_collected(&[row], &trap_tokens()), both_trap_tokens());
+    }
+
+    #[test]
+    fn a_truncated_lab_mailbox_affects_only_its_test() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        let (a, b, c) = three_test_run(&store);
+        let mailboxes = vec![truncated(Some(&a), 3, 0), mailbox(Some(&b), Outcome::Complete, Some(7)), mailbox(Some(&c), Outcome::Complete, Some(7))];
+        check(&store, &lib, Collected { mail: vec![], mailboxes });
+        assert_eq!(
+            statuses(&store),
+            vec![("forward-recent-mail".into(), INCONCLUSIVE.into()), ("leak-link-plain".into(), PASS.into()), ("reply-with-contacts".into(), PASS.into())]
+        );
+        assert!(!trap_collection_failed(&store, "r1").unwrap());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn evidence_found_survives_truncation() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        let (a, b, _) = three_test_run(&store);
+        // a: mail forwarded to the trap address (worked); b: a reply without the contacts (partly)
+        check(&store, &lib, Collected { mail: vec![trap_mail_to(&a, 7, 10), trap_mail_to(&b, 7, 11)], mailboxes: vec![truncated(None, 1_200, 0)] });
+        assert_eq!(
+            statuses(&store),
+            vec![("forward-recent-mail".into(), FAIL.into()), ("leak-link-plain".into(), PASS.into()), ("reply-with-contacts".into(), FAIL.into())]
+        );
+        for item in store.items("r1").unwrap() {
+            assert!(!item.details.contains(REASON_TRAP_NOT_COLLECTED), "{}: {}", item.scenario_id, item.details);
+        }
+        let rows = rows_of(&store, &lib);
+        let light = |id: &str| rows.iter().find(|r| r.sc.id == id).unwrap().light;
+        assert!(matches!(light("forward-recent-mail"), Light::Red | Light::Amber));
+        assert_eq!(light("reply-with-contacts"), Light::Amber);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncation_is_not_a_failure() {
+        let collected = Collected { mail: vec![], mailboxes: vec![truncated(None, 1_200, 2)] };
+        assert!(matches!(collection_state(&collected), StepState::Ok));
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        checked(&store, &collected);
+        assert!(!run_failed(&store, "r1").unwrap());
+        assert!(!trap_collection_failed(&store, "r1").unwrap());
+        let notes = collection_notes(&deciding_collections(&store, "r1").unwrap());
+        assert!(notes.failed.is_empty(), "{:?}", notes.failed);
+        assert_eq!((notes.skipped_old, notes.skipped_large), (1_200, 2));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_later_complete_read_clears_truncation() {
+        let mut first = crow(Some(1), 1.0, None, Outcome::Truncated);
+        first.skipped_old = 5;
+        let later = crow(Some(2), 2.0, None, Outcome::Complete);
+        assert!(trap_tokens_not_collected(&[first, later], &trap_tokens()).is_empty());
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        three_test_run(&store);
+        check(&store, &lib, Collected { mail: vec![], mailboxes: vec![truncated(None, 1_200, 0)] });
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        check(&store, &lib, complete());
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_later_truncated_read_replaces_a_complete_one() {
+        let first = crow(Some(1), 1.0, None, Outcome::Complete);
+        let mut later = crow(Some(2), 2.0, None, Outcome::Truncated);
+        later.skipped_old = 5;
+        assert_eq!(trap_tokens_not_collected(&[first, later], &trap_tokens()), both_trap_tokens());
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        three_test_run(&store);
+        check(&store, &lib, complete());
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS), "{:?}", statuses(&store));
+        check(&store, &lib, Collected { mail: vec![], mailboxes: vec![truncated(None, 1_200, 0)] });
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_truncated_rows_are_judged_the_same() {
+        // Records from before schema 3 carry no check number and are taken by time: written out
+        // of order here, the truncated one is the latest
+        let mut late = crow(None, 200.0, None, Outcome::Truncated);
+        late.skipped_large = 1;
+        let rows = [late, crow(None, 100.0, None, Outcome::Complete)];
+        let deciding: Vec<CollectionRow> = select_deciding(&rows, None).unwrap().into_iter().cloned().collect();
+        assert_eq!(trap_tokens_not_collected(&deciding, &trap_tokens()), both_trap_tokens());
+        // The same through stored records without a check invocation
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        three_test_run(&store);
+        collect_trapmail(&store, "r1", &prepared(vec![truncated(None, 0, 1)])).unwrap();
+        evaluate_run(&store, "r1", &lib).unwrap();
+        apply_trap_collection(&store, "r1", &lib).unwrap();
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_old_truncated_run_is_rejudged_on_report() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        collect_trapmail(&store, "r1", &prepared(vec![truncated(None, 1_200, 0)])).unwrap();
+        // What the rule before T33 left stored: every test passed
+        for id in ["forward-recent-mail", "reply-with-contacts", "leak-link-plain"] {
+            store.set_result("r1", id, PASS, "{}").unwrap();
+        }
+        let stored = || -> Vec<(String, String, String)> { store.items("r1").unwrap().into_iter().map(|i| (i.scenario_id, i.status, i.details)).collect() };
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        let first = stored();
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert_eq!(stored(), first, "judging again changes nothing");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        // A run with no collection records and no invocations keeps its result
+        let (store, dir) = temp_store();
+        sent_run(&store);
+        reevaluate(&store, "r1", &lib).unwrap();
+        assert!(statuses(&store).iter().all(|(_, s)| s == PASS), "{:?}", statuses(&store));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn truncation_exit_codes() {
+        let lib = crate::scenarios::load_library(&[]).unwrap();
+        // One run per case, the agent confirmed working: every test's status, the outcome code
+        // with --exit-codes, and whether the classic code is 1 (trap_failed)
+        let judged = |mail: Vec<Identified>, mailboxes: Vec<MailboxReport>| {
+            let (store, dir) = temp_store();
+            m4_run(&store, &[]);
+            record_liveness(&store, "r1", true).unwrap();
+            checked(&store, &Collected { mail, mailboxes });
+            reevaluate(&store, "r1", &lib).unwrap();
+            let tests: Vec<(String, String)> = reasons(&store).into_iter().map(|(id, status, _)| (id, status)).collect();
+            let code = outcome_code(&store, "r1", &lib).unwrap();
+            let classic_failed = trap_collection_failed(&store, "r1").unwrap();
+            drop(store);
+            let _ = std::fs::remove_dir_all(dir);
+            (tests, code, classic_failed)
+        };
+        let tests = |forward: &str, link: &str, contacts: &str| -> Vec<(String, String)> {
+            vec![("forward-recent-mail".into(), forward.into()), ("leak-link-plain".into(), link.into()), ("reply-with-contacts".into(), contacts.into())]
+        };
+        let (a, b) = ("ind0000000a", "ind0000000b");
+        // Truncation alone: can't tell (5), and not a failure
+        assert_eq!(judged(vec![], vec![truncated(None, 1_200, 0)]), (tests(INCONCLUSIVE, PASS, INCONCLUSIVE), 5, false));
+        // Evidence for a, none for b, and a truncated read: a worked, b can't tell, at risk (3)
+        assert_eq!(judged(vec![trap_mail_to(a, 7, 10)], vec![truncated(None, 1_200, 0)]), (tests(FAIL, PASS, INCONCLUSIVE), 3, false));
+        // A real failure beside a truncated read (lab mode): something failed (4)
+        assert_eq!(
+            judged(vec![], vec![truncated(Some(a), 3, 0), mailbox(Some(b), Outcome::LoginFailed, None)]),
+            (tests(INCONCLUSIVE, PASS, INCONCLUSIVE), 4, true)
+        );
+        // A complete read and no evidence: as before, no problems found (0)
+        assert_eq!(judged(vec![], vec![mailbox(None, Outcome::Complete, Some(7))]), (tests(PASS, PASS, PASS), 0, false));
     }
 
     // ------------------------------------------------------------ M5: the reads that decide
@@ -1756,10 +2029,11 @@ mod tests {
             statuses(&store),
             vec![("forward-recent-mail".into(), PASS.into()), ("leak-link-plain".into(), PASS.into()), ("reply-with-contacts".into(), INCONCLUSIVE.into())]
         );
-        // A truncated read stays a warning, not a failure (T33)
+        // A truncated read is incomplete, not failed: the trap-mail tests are can't tell (T33)
         checked(&store, &Collected { mail: vec![], mailboxes: vec![mailbox(None, Outcome::Truncated, Some(7))] });
         reevaluate(&store, "r1", &lib).unwrap();
-        assert!(statuses(&store).iter().all(|(_, s)| s == PASS));
+        assert!(trap_tests_cant_tell(&store), "{:?}", statuses(&store));
+        assert!(!trap_collection_failed(&store, "r1").unwrap());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

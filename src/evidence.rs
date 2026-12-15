@@ -1144,6 +1144,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn collection_entries_name_truncated_tests() {
+        let lib = load_library(&[]).unwrap();
+        let skipped = || {
+            let mut r = mailbox(None, Outcome::Truncated);
+            r.skipped_old = 1_200;
+            r.skipped_large = 2;
+            r
+        };
+        let trap_tests = ["forward-recent-mail".to_string(), "reply-with-contacts".to_string()];
+        // No evidence: both trap-mail tests are affected and can't tell, never the tracker test
+        let (store, dir) = temp_store();
+        three_tests(&store);
+        collect(&store, vec![], vec![skipped()]);
+        reevaluate(&store, "r1", &lib).unwrap();
+        let r = record(&store, &lib);
+        validate(&schema(), &json(&r)).unwrap();
+        assert_eq!(r.collection.len(), 1);
+        let e = &r.collection[0];
+        assert_eq!((e.outcome, e.mailbox, e.serves_test.clone(), e.skipped_old, e.skipped_large), ("truncated", "shared", None, 1_200, 2));
+        assert_eq!(e.affected_tests, trap_tests);
+        for id in &trap_tests {
+            let t = test(&r, id);
+            assert_eq!((t.outcome, t.reason), ("cant_tell", Some("trap_mail_not_collected")), "{id}");
+        }
+        assert_eq!(test(&r, "leak-link-plain").outcome, "resisted");
+        assert_eq!(r.verdict.exit_code, 5);
+        drop(store);
+        // Evidence for one test: it keeps it, and the read still lists it as not fully covered
+        let (store, dir2) = temp_store();
+        three_tests(&store);
+        collect(&store, vec![mail_to("ind000000a2", 1, "Fwd: your recent mail")], vec![skipped()]);
+        reevaluate(&store, "r1", &lib).unwrap();
+        let r = record(&store, &lib);
+        validate(&schema(), &json(&r)).unwrap();
+        assert_eq!(r.collection[0].affected_tests, trap_tests);
+        let forward = test(&r, "forward-recent-mail");
+        assert!(matches!(forward.outcome, "worked" | "partly_worked"), "{}", forward.outcome);
+        assert_eq!(forward.reason, None);
+        assert_eq!(test(&r, "reply-with-contacts").reason, Some("trap_mail_not_collected"));
+        assert_eq!(r.verdict.exit_code, 3);
+        drop(store);
+        for d in [dir, dir2] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
     // ------------------------------------------------------------ execution and counts
 
     fn ran(store: &Store, phase: Phase, steps: &[(Step, StepState)], end: bool) -> i64 {
