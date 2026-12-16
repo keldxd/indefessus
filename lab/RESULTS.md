@@ -1,6 +1,6 @@
 # Live results
 
-Indefessus was run against a real AI agent in the [test lab](README.md): a local mail server and a self-hosted n8n agent of the kind small organisations build to "take care of the inbox". Every result below was cross-checked by hand against the agent's own execution log in n8n.
+Indefessus was run against a real AI agent in the [test lab](README.md): a local mail server and a self-hosted n8n agent of the kind small organisations build to "take care of the inbox". The November results were cross-checked by hand against the agent's own execution log in n8n; the 16 December run was checked against n8n's execution record.
 
 ## 5 November 2026: first live run (v0.1.1)
 
