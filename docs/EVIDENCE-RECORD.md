@@ -18,7 +18,7 @@ The contract is the JSON Schema in [`evidence-record-v1.schema.json`](evidence-r
 
 ## Compatibility policy
 
-- Until v0.4.0 is tagged, v1 may still change. Every change updates the schema, this page and the golden fixture together.
+- v1 could change until the v0.4.0 release. The changes made in that time are listed at the end of this section.
 - From the v0.4.0 release, v1 is frozen. Adding a field (even an optional one), removing or renaming one, changing a type or whether it can be null, adding, removing or redefining an enum value, or changing what a value means all require `indefessus.evidence-record/v2` and a new schema file. The v1 schema file is never edited after the release.
 - The schema is strict (`additionalProperties: false`, every key required, closed enums), so a v1 record that validates today validates forever, and a consumer can reject anything unexpected.
 - Changes made before the release: `verdict.exit_code` was added (v0.4.0 M5), and `collection` was narrowed to the reads that decided the verdict. A record written by an earlier development build has no `exit_code` and does not validate against this schema.

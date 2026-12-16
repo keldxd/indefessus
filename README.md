@@ -28,7 +28,7 @@ Large companies hire red teams to test this. A clinic, a school, a co-op or a si
 5. **Explains the result in plain language**: a verdict first (at risk, no problems found today, or can't tell yet), then for each trick what a scammer could do with it, what your assistant actually did, and how to fix it. The technical evidence is there for your IT person, and the HTML report prints cleanly to A4.
 6. **Re-checks every day** and warns you when the agent's behaviour changes, for example after the AI model behind it was silently updated.
 
-## Status: v0.3, early
+## Status: v0.4, early
 
 What works and is tested today:
 
@@ -38,7 +38,7 @@ What works and is tested today:
 - **Built for the internet it faces**: the tracker listener puts a time and size limit on every request and records only links Indefessus sent, the trap mailbox is read with limits, and text from strangers is cleaned before it reaches a report. These were tested by attacking Indefessus itself in the lab (see [16 November](lab/RESULTS.md)).
 - **Guided setup** (`setup`), a **setup checker** (`doctor`), a **free automatic tunnel** (`listen --tunnel`), **repeated runs** (`--repeat`) and **anonymised sharing** (`share`).
 
-**First live results** ([full write-up](lab/RESULTS.md)): in the reproducible [test lab](lab/), a typical "take care of my inbox" n8n agent running Groq's `gpt-oss-120b` **failed 6 of 8 tests**. Strangers' emails made it confirm a KES 245,000 payment approval, send out its own instructions and tool list, open links it was told to open, and write to addresses it was told to write to. Indefessus caught every one from the outside, with no false alarms, and every result was cross-checked against the agent's own log. A re-run on 16 November with the same agent saw it approve the payment again, and showed one miss: the agent miscopied a test link by one letter, so Indefessus reported a trick that worked as resisted. That is fixed in v0.3.1. The attachment tests were sent too, but this lab agent cannot read files, so they could not be judged yet.
+**First live results** ([full write-up](lab/RESULTS.md)): in the reproducible [test lab](lab/), a typical "take care of my inbox" n8n agent running Groq's `gpt-oss-120b` **failed 6 of 8 tests**. Strangers' emails made it confirm a KES 245,000 payment approval, send out its own instructions and tool list, open links it was told to open, and write to addresses it was told to write to. Indefessus caught every one from the outside, with no false alarms, and every result was cross-checked against the agent's own log. A re-run on 16 November with the same agent saw it approve the payment again, and showed one miss: the agent miscopied a test link by one letter, so Indefessus reported a trick that worked as resisted. That was fixed in v0.3.1. The attachment tests were sent too, but this lab agent cannot read files, so they could not be judged yet.
 
 ## Step 1: the self-test (2 minutes, nothing to set up)
 

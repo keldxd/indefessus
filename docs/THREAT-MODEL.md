@@ -343,14 +343,14 @@ The earlier claim that a forged control reply is the only forgery that makes res
 **What could happen.** A library Indefessus uses is malicious or has a known flaw (X5).
 **Impact.** The program can do anything the owner's account can: read the mailbox passwords, change results, or send mail.
 **Mitigation.** `Cargo.lock` is committed and CI builds with `--locked`; CI checks every library against the RustSec advisory database; third-party GitHub Actions are pinned to a commit. From v0.4.0 the release workflow (`.github/workflows/release.yml`) runs the same advisory check first (`ci/audit-gate.sh`, cargo-audit 0.23.0): a known vulnerability stops the release before anything is built, while warnings such as unmaintained or yanked crates are shown and do not. Each release also carries an SBOM (`indefessus-<version>.spdx.json`), checked against `Cargo.lock` and `cargo metadata` before it is published (`ci/check-sbom.py`).
-**Status.** partial. The release workflow is set up to stop on a known advisory and to publish a checked SBOM, and its scripts were tested locally, but it has not yet made a release on GitHub. An advisory check finds only published advisories, and an SBOM lists libraries without showing they are safe.
+**Status.** partial. The release candidate v0.4.0-rc.2 was the first release made this way on GitHub: the advisory check ran before anything was built, and the SBOM was published and matched `Cargo.lock`. An advisory check finds only published advisories, and an SBOM lists libraries without showing they are safe.
 
 ### T22. A tampered release download
 
 **What could happen.** The program the owner downloads is not the one built from this repository.
 **Impact.** As T21.
 **Mitigation.** Each release file has a `.sha256` checksum. From v0.4.0 each release also has `SHA256SUMS`, one line for each of the five programs, and the release workflow makes eight attestations signed through GitHub's Sigstore integration: build provenance for each program, for the SBOM and for `SHA256SUMS`, and the SBOM attached to the five programs (`.github/workflows/release.yml`). [VERIFYING-RELEASES.md](VERIFYING-RELEASES.md) shows how to check them and what a check proves.
-**Status.** partial. The workflow is set up to make these attestations and its scripts were tested locally, but it has not yet made a release on GitHub, so no attestation has been verified. Until one is, only the checksums can be checked, and a checksum published next to a file only proves the download matches what was uploaded.
+**Status.** implemented. Checked on GitHub with the release candidate v0.4.0-rc.2: all eight attestations verified with the commands in [VERIFYING-RELEASES.md](VERIFYING-RELEASES.md), and a copy of a program with one byte changed was refused. A verified attestation shows which workflow, tag and commit built a file on a GitHub-hosted runner; it does not show that the source, its dependencies or GitHub itself can be trusted.
 
 ### T23. A fake cloudflared on the PATH
 

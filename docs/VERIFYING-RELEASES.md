@@ -2,8 +2,6 @@
 
 From 0.4.0, every Indefessus release comes with evidence of where it was built. This page shows how to check it, and says plainly what the checks prove and what they do not.
 
-> **Provisional.** The commands marked *provisional* below need a real release attestation, which first exists with the release candidate v0.4.0-rc.1. They follow GitHub's documentation, but have not yet been run against an Indefessus release. They will be confirmed or corrected after that run. The checksum commands in step 2 are already checked.
-
 ## What each release contains
 
 Every release has exactly these 12 files, plus GitHub's automatic source `.zip` and `.tar.gz`:
@@ -71,6 +69,8 @@ macOS (for the Apple Silicon program; use `indefessus-macos-x86_64` for Intel):
 grep ' indefessus-macos-arm64$' SHA256SUMS | shasum -a 256 -c
 ```
 
+This command has not yet been checked on a Mac.
+
 Windows PowerShell:
 
 ```
@@ -84,15 +84,13 @@ A checksum on its own only shows the file was not changed on the way to you. The
 
 ## 3. Check where the program was built (A)
 
-*Provisional.*
-
 ```
 gh attestation verify <program> <id flags>
 ```
 
 ## 4. Check which commit it was built from
 
-*Partly provisional.* Find the commit the tag points to:
+Find the commit the tag points to:
 
 ```
 git ls-remote https://github.com/keldxd/indefessus 'refs/tags/<tag>*'
@@ -106,7 +104,7 @@ gh attestation verify <program> <id flags> --source-digest <commit>
 
 ## 5. Check the SBOM attached to the program (B)
 
-*Provisional.* This takes the SBOM out of the attestation for your program and compares it with the SBOM file you downloaded:
+This takes the SBOM out of the attestation for your program and compares it with the SBOM file you downloaded:
 
 ```
 gh attestation verify <program> <id flags> --predicate-type https://spdx.dev/Document/v2.3 --format json --jq '.[].verificationResult.statement.predicate' > attested.spdx.json
@@ -115,19 +113,15 @@ jq -S . indefessus-<version>.spdx.json > b.json
 cmp a.json b.json
 ```
 
-`cmp` prints nothing when the two are the same. The `--jq` path is the one GitHub's documentation shows; it will be confirmed on the first release.
+`cmp` prints nothing when the two are the same. The `--jq` path was checked on the v0.4.0-rc.2 release.
 
 ## 6. Check where the SBOM file came from (S)
-
-*Provisional.*
 
 ```
 gh attestation verify indefessus-<version>.spdx.json <id flags>
 ```
 
 ## 7. Check where SHA256SUMS came from (C)
-
-*Provisional.*
 
 ```
 gh attestation verify SHA256SUMS <id flags>
