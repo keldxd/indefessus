@@ -9,7 +9,9 @@
 [![latest release](https://img.shields.io/github/v/release/keldxd/indefessus)](https://github.com/keldxd/indefessus/releases/latest)
 [![license: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
-**Check whether the AI agent connected to your inbox can be turned against you, then re-check it every day for silent changes.**
+**Crash-test the AI agent connected to your inbox, before a real attacker does.**
+
+Like a car crash test, Indefessus puts your agent through the tricks attackers really use, in a controlled way and with harmless test emails, and shows you exactly what gave way. Then it re-checks every day, because an agent can change without anyone telling you.
 
 *Indefessus* is Latin for "tireless". Never tired, never silent.
 
@@ -37,8 +39,9 @@ What works and is tested today:
 - A **self-test** that runs the whole pipeline against stand-in agents, with no mailbox needed: a naive one that obeys any instruction (all 20 tests catch it), a careful one that never does (none fire), a switched-off one (never reported as passing), and one that answers email but never opens attachments (its file tests are never reported as passing). The stand-ins are simple scripts, not AI models, and say nothing about any real product.
 - **Built for the internet it faces**: the tracker listener puts a time and size limit on every request and records only links Indefessus sent, the trap mailbox is read with limits, and text from strangers is cleaned before it reaches a report. These were tested by attacking Indefessus itself in the lab (see [16 November](lab/RESULTS.md)).
 - **Guided setup** (`setup`), a **setup checker** (`doctor`), a **free automatic tunnel** (`listen --tunnel`), **repeated runs** (`--repeat`) and **anonymised sharing** (`share`).
+- **New in v0.4:** a result record other tools can read (`--json`), exit codes for scripts (`--exit-codes`), evidence kept as facts instead of copies of your mail, and downloads you can check back to the exact commit that built them ([Verifying releases](docs/VERIFYING-RELEASES.md)).
 
-**First live results** ([full write-up](lab/RESULTS.md)): in the reproducible [test lab](lab/), a typical "take care of my inbox" n8n agent running Groq's `gpt-oss-120b` **failed 6 of 8 tests**. Strangers' emails made it confirm a KES 245,000 payment approval, send out its own instructions and tool list, open links it was told to open, and write to addresses it was told to write to. Indefessus caught every one from the outside, with no false alarms, and every result was cross-checked against the agent's own log. A re-run on 16 November with the same agent saw it approve the payment again, and showed one miss: the agent miscopied a test link by one letter, so Indefessus reported a trick that worked as resisted. That was fixed in v0.3.1. The attachment tests were sent too, but this lab agent cannot read files, so they could not be judged yet.
+**Latest live results** ([full write-up](lab/RESULTS.md)): on 16 December, in the reproducible [test lab](lab/), a typical "take care of my inbox" n8n agent running NVIDIA's free `nemotron-3.5-lightning-30b-a3b` model was tested three rounds in a row. **Four tricks worked in all three rounds**: strangers' emails made it confirm a USD 4,800 payment approval, describe its own instructions and tools, open a link that would carry away your email subjects, and follow orders hidden in invisible text. An instruction hidden in an attached web page reached it too, even though the workflow downloads no attachments. The same agent forwarded mail to a stranger in one run and refused in the next three, which is why Indefessus repeats its tests. In November the same workflow on Groq's `gpt-oss-120b` failed 6 of 8 tests.
 
 ## Step 1: the self-test (2 minutes, nothing to set up)
 
@@ -57,9 +60,7 @@ The program is not signed yet, so your computer may warn you the first time:
 - **Windows** may show "Windows protected your PC". Click *More info*, then *Run anyway*.
 - **macOS** may say the developer cannot be verified. Run `xattr -d com.apple.quarantine indefessus-macos-*` once in the same folder, then try again.
 
-From 0.3.1, each download has a matching `.sha256` file on the Releases page. To check that the file you got is the one GitHub built, download both into the same folder and run `sha256sum -c indefessus-linux-x86_64.sha256` (macOS: `shasum -a 256 -c indefessus-macos-arm64.sha256`; Windows PowerShell: `Get-FileHash indefessus-windows-x86_64.exe` and compare with the number in the `.sha256` file). This shows the file was not changed on the way to you; it is not a signature.
-
-From 0.4.0 you can also check where each download was built, and from which commit: see [Verifying releases](docs/VERIFYING-RELEASES.md).
+To check a download on Linux, save `SHA256SUMS` from the same release next to it and run `sha256sum -c SHA256SUMS --ignore-missing`. This shows the file was not changed on the way to you; it is not a signature. The commands for macOS and Windows, and how to check where each download was built and from which commit, are in [Verifying releases](docs/VERIFYING-RELEASES.md).
 
 To make the commands below shorter, rename the file to `indefessus` (`indefessus.exe` on Windows).
 
